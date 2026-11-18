@@ -1,0 +1,8 @@
+{
+  "name": "Mon portefeuille",
+  "description": "Application éditoriale de gestion de budget mensuel par catégorie, suivi des recettes et dépenses, graphiques interactifs, récurrences et alertes de dépassement.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
