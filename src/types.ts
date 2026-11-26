@@ -4,6 +4,9 @@ export interface AuthUser {
   id: string;
   email: string;
   full_name?: string;
+  phone?: string;
+  city?: string;
+  avatar_url?: string;
   mode: 'supabase' | 'local';
 }
 
@@ -99,3 +102,51 @@ export interface BootstrapPayload {
   storageStatus: StorageStatus;
   sqlSchema: string;
 }
+
+export interface ComparativeReportCell {
+  planned: number;
+  actual: number;
+  hasExplicitBudget: boolean;
+}
+
+export interface ComparativeReportRow {
+  category: Category;
+  cells: Record<string, ComparativeReportCell>;
+  totalPlanned: number;
+  totalActual: number;
+}
+
+export interface ComparativeReportMonthTotals {
+  month_key: string;
+  incomePlanned: number;
+  incomeActual: number;
+  expensePlanned: number;
+  expenseActual: number;
+  netPlanned: number;
+  netActual: number;
+}
+
+export interface ComparativeReportPayload {
+  startMonth: string;
+  endMonth: string;
+  months: string[];
+  rows: ComparativeReportRow[];
+  monthTotals: ComparativeReportMonthTotals[];
+  priorRealBalance?: number;
+  periodTotals: {
+    incomePlanned: number;
+    incomeActual: number;
+    expensePlanned: number;
+    expenseActual: number;
+    netPlanned: number;
+    netActual: number;
+  };
+}
+
+export interface ReportJournalPayload {
+  startMonth: string;
+  endMonth: string;
+  months: string[];
+  transactions: Transaction[];
+}
+

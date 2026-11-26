@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Pencil, Plus, Search, Trash2, Upload } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Pencil, Plus, Search, Trash2, Upload, X } from 'lucide-react';
 import type { Category, PaymentMethod, Transaction } from '../types.ts';
 import { formatDateShort, formatEUR } from '../utils/format.ts';
 import { CategoryIcon, PaymentMethodIcon } from '../utils/icons.tsx';
@@ -30,6 +30,24 @@ export function TransactionsView({
   const [categoryFilter, setCategoryFilter] = useState(initialCategoryFilter);
   const [paymentMethodFilter, setPaymentMethodFilter] = useState('all');
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [confirmingTx, setConfirmingTx] = useState<Transaction | null>(null);
+  const [deleteError, setDeleteError] = useState('');
+
+  useEffect(() => {
+    setCategoryFilter(initialCategoryFilter);
+  }, [initialCategoryFilter]);
+
+  useEffect(() => {
+    if (!confirmingTx) return;
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape' && !deletingId) {
+        setConfirmingTx(null);
+        setDeleteError('');
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [confirmingTx, deletingId]);
 
   const paymentMethodOptions = useMemo(() => {
     const names = new Set<string>(paymentMethods.map((pm) => pm.name));
@@ -64,19 +82,41 @@ export function TransactionsView({
   }, [transactions, typeFilter, categoryFilter, paymentMethodFilter, search, categories]);
 
   const filteredSummary = useMemo(() => {
-    const income = filtered
+    const incomeCents = filtered
       .filter((t) => t.type === 'income')
-      .reduce((acc, t) => acc + t.amount, 0);
-    const expense = filtered
+      .reduce((acc, t) => acc + Math.round(t.amount * 100), 0);
+    const expenseCents = filtered
       .filter((t) => t.type === 'expense')
-      .reduce((acc, t) => acc + t.amount, 0);
-    return { income, expense };
+      .reduce((acc, t) => acc + Math.round(t.amount * 100), 0);
+    return {
+      income: incomeCents / 100,
+      expense: expenseCents / 100,
+    };
   }, [filtered]);
 
-  async function handleDelete(id: string) {
-    setDeletingId(id);
+  function openDeleteConfirmation(tx: Transaction) {
+    setDeleteError('');
+    setConfirmingTx(tx);
+  }
+
+  function closeDeleteConfirmation() {
+    if (deletingId) return;
+    setConfirmingTx(null);
+    setDeleteError('');
+  }
+
+  async function handleConfirmDelete() {
+    if (!confirmingTx) return;
+    const targetId = confirmingTx.id;
+    setDeletingId(targetId);
+    setDeleteError('');
     try {
-      await onDelete(id);
+      await onDelete(targetId);
+      setConfirmingTx(null);
+    } catch (err) {
+      setDeleteError(
+        err instanceof Error ? err.message : "Impossible de supprimer l'opération."
+      );
     } finally {
       setDeletingId(null);
     }
@@ -125,8 +165,18 @@ export function TransactionsView({
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Rechercher un libellé, un moyen de paiement ou une catégorie..."
-            className="w-full pl-9 pr-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-900"
+            className="w-full pl-9 pr-9 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-900"
           />
+          {search && (
+            <button
+              type="button"
+              onClick={() => setSearch('')}
+              aria-label="Effacer la recherche"
+              className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 rounded-md transition-colors"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
@@ -271,7 +321,7 @@ export function TransactionsView({
                           <button
                             type="button"
                             disabled={deletingId === tx.id}
-                            onClick={() => handleDelete(tx.id)}
+                            onClick={() => openDeleteConfirmation(tx)}
                             className="p-1.5 text-slate-400 hover:text-[#DC2626] hover:bg-red-50 rounded-md transition-colors disabled:opacity-40"
                             aria-label={`Supprimer ${tx.label}`}
                           >
@@ -287,6 +337,118 @@ export function TransactionsView({
           </div>
         )}
       </div>
+
+      {confirmingTx && (() => {
+        const confirmingCat = categories.find((c) => c.id === confirmingTx.category_id);
+        const isDeleting = deletingId === confirmingTx.id;
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 backdrop-blur-[2px] p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-tx-title"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                closeDeleteConfirmation();
+              }
+            }}
+          >
+            <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden">
+              <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <AlertTriangle className="w-5 h-5 text-[#DC2626] shrink-0" />
+                  <h3 id="delete-tx-title" className="text-base font-semibold text-slate-900">
+                    Supprimer l&apos;opération
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={closeDeleteConfirmation}
+                  className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-md transition-colors disabled:opacity-40"
+                  aria-label="Fermer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-6 space-y-4 text-xs text-slate-600 leading-relaxed">
+                <p>Voulez-vous vraiment supprimer cette opération du journal ?</p>
+
+                <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-2">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-slate-900 break-words">
+                        {confirmingTx.label}
+                      </p>
+                      <p className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
+                        {formatDateShort(confirmingTx.occurred_on)}
+                      </p>
+                    </div>
+                    <span
+                      className={`text-sm font-mono tabular-nums font-semibold shrink-0 ${
+                        confirmingTx.type === 'income' ? 'text-[#16A34A]' : 'text-slate-900'
+                      }`}
+                    >
+                      {confirmingTx.type === 'income' ? '+' : '-'}
+                      {formatEUR(confirmingTx.amount)}
+                    </span>
+                  </div>
+
+                  <div className="pt-2 border-t border-slate-200/80 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+                    <span className="inline-flex items-center gap-1.5">
+                      {confirmingCat && (
+                        <CategoryIcon
+                          iconKey={confirmingCat.icon}
+                          className="w-3.5 h-3.5 shrink-0"
+                          style={{ color: confirmingCat.color }}
+                        />
+                      )}
+                      <span>{confirmingCat?.name || 'Catégorie'}</span>
+                    </span>
+                    {confirmingTx.payment_method && (
+                      <span className="inline-flex items-center gap-1.5">
+                        <PaymentMethodIcon
+                          name={confirmingTx.payment_method}
+                          className="w-3.5 h-3.5 shrink-0"
+                        />
+                        <span>{confirmingTx.payment_method}</span>
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <p>Cette action est définitive et recalculera les totaux du mois.</p>
+
+                {deleteError && (
+                  <div className="p-3 text-xs text-[#DC2626] bg-red-50 border border-red-200 rounded-lg">
+                    {deleteError}
+                  </div>
+                )}
+              </div>
+
+              <div className="px-6 py-4 border-t border-slate-100 flex items-center justify-end gap-2 bg-white">
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={closeDeleteConfirmation}
+                  className="px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50 rounded-lg transition-colors"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="button"
+                  disabled={isDeleting}
+                  onClick={handleConfirmDelete}
+                  className="px-4 py-2 text-xs font-medium text-white bg-[#DC2626] hover:bg-red-700 disabled:opacity-50 rounded-lg transition-colors"
+                >
+                  {isDeleting ? 'Suppression...' : 'Confirmer la suppression'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

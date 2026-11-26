@@ -4,15 +4,18 @@ import {
   ArrowLeftRight,
   Bell,
   CalendarClock,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Database,
+  FileSpreadsheet,
   LayoutDashboard,
   LogOut,
   Menu,
   PiggyBank,
   Plus,
   Settings,
+  User,
   X,
 } from 'lucide-react';
 import type {
@@ -31,12 +34,15 @@ import {
   shiftMonth,
 } from './utils/format.ts';
 import { fireBrowserBudgetNotification } from './utils/notifications.ts';
-import { AuthView } from './components/AuthView.tsx';
+import { AuthView, type RecoveryTokenState } from './components/AuthView.tsx';
 import { OverviewView } from './components/OverviewView.tsx';
 import { BudgetsView } from './components/BudgetsView.tsx';
 import { TransactionsView } from './components/TransactionsView.tsx';
 import { RecurringView } from './components/RecurringView.tsx';
 import { type SettingsTab, SettingsView } from './components/SettingsView.tsx';
+import { type ReportsTab, ReportsView } from './components/ReportsView.tsx';
+import { AccountView } from './components/AccountView.tsx';
+import { MonthPickerTrigger } from './components/MonthPickerPopover.tsx';
 import { TransactionModal } from './components/TransactionModal.tsx';
 import { type ImportKind, ImportModal } from './components/ImportModal.tsx';
 import type {
@@ -45,7 +51,14 @@ import type {
   ParsedTransactionImport,
 } from './utils/importParser.ts';
 
-type NavView = 'overview' | 'budgets' | 'transactions' | 'recurring' | 'settings';
+type NavView =
+  | 'overview'
+  | 'budgets'
+  | 'transactions'
+  | 'reports'
+  | 'recurring'
+  | 'settings'
+  | 'account';
 
 interface ToastMessage {
   id: string;
@@ -61,9 +74,20 @@ const VIEW_LABELS: Record<NavView, string> = {
   overview: "Vue d'ensemble",
   budgets: 'Budgets & Seuils',
   transactions: 'Transactions',
+  reports: 'Rapports',
   recurring: 'Récurrences',
   settings: 'Paramètres',
+  account: 'Compte',
 };
+
+function getUserInitials(user: AuthUser): string {
+  const source = (user.full_name || user.email || 'U').trim();
+  const parts = source.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
 
 export default function App() {
   const [authChecking, setAuthChecking] = useState(true);
@@ -72,10 +96,14 @@ export default function App() {
     localStorage.getItem(TOKEN_STORAGE_KEY)
   );
   const [initialStorageStatus, setInitialStorageStatus] = useState<StorageStatus | null>(null);
+  const [recoveryToken, setRecoveryToken] = useState<RecoveryTokenState | null>(null);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
 
   const [monthKey, setMonthKey] = useState<string>(() => getCurrentMonthKeyClient());
   const [activeView, setActiveView] = useState<NavView>('overview');
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('categories');
+  const [reportsTab, setReportsTab] = useState<ReportsTab>('comparative');
+  const [reportsMenuOpen, setReportsMenuOpen] = useState(true);
   const [txCategoryFilter, setTxCategoryFilter] = useState<string>('all');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -89,6 +117,7 @@ export default function App() {
   const [importInitialKind, setImportInitialKind] = useState<ImportKind>('transactions');
   const [alertsMenuOpen, setAlertsMenuOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [reportRefreshTrigger, setReportRefreshTrigger] = useState(0);
 
   const alertsMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -108,9 +137,50 @@ export default function App() {
     setData(null);
   }, []);
 
+  const isOversizedToken = (token: string | null | undefined): boolean =>
+    Boolean(token && token.length > 4096);
+
+  const tryRefreshSession = useCallback(async (): Promise<{
+    user: AuthUser;
+    access_token: string;
+    refresh_token?: string;
+  } | null> => {
+    const refresh = localStorage.getItem(REFRESH_STORAGE_KEY);
+    if (!refresh) return null;
+    try {
+      const refreshRes = await fetch('/api/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refresh }),
+      });
+      if (!refreshRes.ok) return null;
+      const refreshed = (await refreshRes.json()) as {
+        user: AuthUser;
+        access_token: string;
+        refresh_token?: string;
+      };
+      localStorage.setItem(TOKEN_STORAGE_KEY, refreshed.access_token);
+      if (refreshed.refresh_token) {
+        localStorage.setItem(REFRESH_STORAGE_KEY, refreshed.refresh_token);
+      }
+      setAccessToken(refreshed.access_token);
+      setAuthUser(refreshed.user);
+      return refreshed;
+    } catch {
+      return null;
+    }
+  }, []);
+
   const apiFetch = useCallback(
     async (input: string, init: RequestInit = {}, tokenOverride?: string): Promise<Response> => {
-      const token = tokenOverride ?? accessToken;
+      let token = tokenOverride ?? accessToken;
+      if (isOversizedToken(token)) {
+        const refreshed = await tryRefreshSession();
+        if (refreshed && !isOversizedToken(refreshed.access_token)) {
+          token = refreshed.access_token;
+        }
+      }
+
       const headers = new Headers(init.headers || {});
       if (token) {
         headers.set('Authorization', `Bearer ${token}`);
@@ -119,79 +189,123 @@ export default function App() {
         headers.set('Content-Type', 'application/json');
       }
 
-      const res = await fetch(input, { ...init, headers });
-      if (res.status === 401) {
-        const refresh = localStorage.getItem(REFRESH_STORAGE_KEY);
-        if (refresh) {
-          const refreshRes = await fetch('/api/auth/refresh', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ refresh_token: refresh }),
-          });
-          if (refreshRes.ok) {
-            const refreshed = (await refreshRes.json()) as {
-              user: AuthUser;
-              access_token: string;
-              refresh_token?: string;
-            };
-            localStorage.setItem(TOKEN_STORAGE_KEY, refreshed.access_token);
-            if (refreshed.refresh_token) {
-              localStorage.setItem(REFRESH_STORAGE_KEY, refreshed.refresh_token);
-            }
-            setAccessToken(refreshed.access_token);
-            setAuthUser(refreshed.user);
-            headers.set('Authorization', `Bearer ${refreshed.access_token}`);
-            return fetch(input, { ...init, headers });
-          }
+      const fetchInit: RequestInit = {
+        ...init,
+        headers,
+        cache: init.cache ?? 'no-store',
+      };
+      const res = await fetch(input, fetchInit);
+      const method = (init.method || 'GET').toUpperCase();
+      const shouldRetryWithRefresh =
+        res.status === 401 ||
+        ((res.status === 400 || res.status === 431) && (isOversizedToken(token) || method === 'GET'));
+
+      if (shouldRetryWithRefresh) {
+        const refreshed = await tryRefreshSession();
+        if (refreshed && !isOversizedToken(refreshed.access_token)) {
+          headers.set('Authorization', `Bearer ${refreshed.access_token}`);
+          return fetch(input, { ...fetchInit, headers });
         }
-        clearSession();
+        if (res.status === 401 || isOversizedToken(token)) {
+          clearSession();
+        }
       }
       return res;
     },
-    [accessToken, clearSession]
+    [accessToken, clearSession, tryRefreshSession]
   );
 
-  // Check initial session on mount
+  // Check initial session & password recovery callback params on mount
   useEffect(() => {
     let active = true;
     async function checkSession() {
       setAuthChecking(true);
       try {
+        const hashRaw = window.location.hash.startsWith('#')
+          ? window.location.hash.slice(1)
+          : window.location.hash;
+        const hashParams = new URLSearchParams(hashRaw);
+        const searchParams = new URLSearchParams(window.location.search);
+
+        const recoveryType = hashParams.get('type') || searchParams.get('type');
+        const recoveryAccess = hashParams.get('access_token') || searchParams.get('access_token');
+        const recoveryHash = searchParams.get('token_hash') || hashParams.get('token_hash');
+        const callbackError = hashParams.get('error') || searchParams.get('error');
+        const callbackErrorCode = hashParams.get('error_code') || searchParams.get('error_code');
+        const callbackErrorDesc =
+          hashParams.get('error_description') || searchParams.get('error_description');
+
+        const hasRecoveryCallback =
+          recoveryType === 'recovery' && Boolean(recoveryAccess || recoveryHash);
+
+        if (hasRecoveryCallback) {
+          window.history.replaceState(null, '', window.location.pathname);
+          if (!active) return;
+          setRecoveryError(null);
+          setRecoveryToken({
+            accessToken: recoveryAccess || undefined,
+            tokenHash: recoveryHash || undefined,
+          });
+          clearSession();
+          const res = await fetch('/api/auth/session');
+          const body = (await res.json().catch(() => ({}))) as {
+            storageStatus?: StorageStatus;
+          };
+          if (active && body.storageStatus) {
+            setInitialStorageStatus(body.storageStatus);
+          }
+          return;
+        }
+
+        if (callbackError || callbackErrorCode) {
+          window.history.replaceState(null, '', window.location.pathname);
+          if (!active) return;
+          const isExpired =
+            callbackErrorCode === 'otp_expired' ||
+            (callbackErrorDesc || '').toLowerCase().includes('expired') ||
+            (callbackErrorDesc || '').toLowerCase().includes('invalid');
+          setRecoveryError(
+            isExpired
+              ? "Le lien de confirmation est invalide ou a expiré (il est à usage unique et expire rapidement, ou a pu être pré-ouvert par votre messagerie). Demandez un nouveau lien ci-dessous."
+              : callbackErrorDesc || 'Le lien de confirmation a été refusé. Veuillez réessayer.'
+          );
+          clearSession();
+          const res = await fetch('/api/auth/session');
+          const body = (await res.json().catch(() => ({}))) as {
+            storageStatus?: StorageStatus;
+          };
+          if (active && body.storageStatus) {
+            setInitialStorageStatus(body.storageStatus);
+          }
+          return;
+        }
+
         const storedToken = localStorage.getItem(TOKEN_STORAGE_KEY);
-        const headers: HeadersInit = storedToken
-          ? { Authorization: `Bearer ${storedToken}` }
-          : {};
+        const headers: HeadersInit =
+          storedToken && !isOversizedToken(storedToken)
+            ? { Authorization: `Bearer ${storedToken}` }
+            : {};
         const res = await fetch('/api/auth/session', { headers });
-        const body = (await res.json()) as {
+        const body = (await res.json().catch(() => ({
+          user: null,
+          storageStatus: null,
+        }))) as {
           user: AuthUser | null;
-          storageStatus: StorageStatus;
+          storageStatus: StorageStatus | null;
         };
         if (!active) return;
-        setInitialStorageStatus(body.storageStatus);
+        if (body.storageStatus) {
+          setInitialStorageStatus(body.storageStatus);
+        }
 
         if (body.user) {
           setAuthUser(body.user);
           setAccessToken(storedToken);
         } else {
           const refresh = localStorage.getItem(REFRESH_STORAGE_KEY);
-          if (refresh && body.storageStatus.supabaseConfigured) {
-            const rRes = await fetch('/api/auth/refresh', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ refresh_token: refresh }),
-            });
-            if (rRes.ok && active) {
-              const refreshed = (await rRes.json()) as {
-                user: AuthUser;
-                access_token: string;
-                refresh_token?: string;
-              };
-              localStorage.setItem(TOKEN_STORAGE_KEY, refreshed.access_token);
-              if (refreshed.refresh_token) {
-                localStorage.setItem(REFRESH_STORAGE_KEY, refreshed.refresh_token);
-              }
-              setAccessToken(refreshed.access_token);
-              setAuthUser(refreshed.user);
+          if (refresh && body.storageStatus?.supabaseConfigured) {
+            const refreshed = await tryRefreshSession();
+            if (refreshed && active) {
               return;
             }
           }
@@ -207,7 +321,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [clearSession]);
+  }, [clearSession, tryRefreshSession]);
 
   const handleNewlyTriggeredAlerts = useCallback(
     (alerts?: BudgetAlert[]) => {
@@ -236,10 +350,12 @@ export default function App() {
       try {
         const res = await apiFetch(`/api/bootstrap?month=${encodeURIComponent(targetMonth)}`);
         if (!res.ok) {
-          throw new Error(`Erreur serveur (${res.status})`);
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || `Erreur serveur (${res.status})`);
         }
         const payload = (await res.json()) as BootstrapPayload;
         setData(payload);
+        setReportRefreshTrigger((v) => v + 1);
         handleNewlyTriggeredAlerts(payload.newlyTriggeredAlerts);
       } catch (err) {
         setLoadError((err as Error).message || 'Impossible de charger vos données budgétaires.');
@@ -304,6 +420,115 @@ export default function App() {
     setActiveView('overview');
   }
 
+  async function handleUpdateProfile(payload: {
+    full_name: string;
+    email: string;
+    phone: string;
+    city: string;
+    avatar_url?: string;
+  }): Promise<{ emailConfirmationRequired?: boolean }> {
+    const res = await apiFetch('/api/account/profile', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      user?: AuthUser;
+      emailConfirmationRequired?: boolean;
+      error?: string;
+    };
+    if (!res.ok || !body.user) {
+      throw new Error(body.error || 'Impossible de mettre à jour le profil.');
+    }
+    setAuthUser(body.user);
+    pushToast({
+      title: 'Profil mis à jour',
+      detail: body.emailConfirmationRequired
+        ? 'Confirmez votre nouvelle adresse e-mail via le lien reçu.'
+        : undefined,
+      tone: 'info',
+    });
+    return { emailConfirmationRequired: body.emailConfirmationRequired };
+  }
+
+  async function handleChangePassword(payload: {
+    current_password: string;
+    new_password: string;
+  }): Promise<string> {
+    const res = await apiFetch('/api/account/change-password', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      access_token?: string;
+      refresh_token?: string;
+      message?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      throw new Error(body.error || 'Impossible de modifier le mot de passe.');
+    }
+    if (body.access_token) {
+      localStorage.setItem(TOKEN_STORAGE_KEY, body.access_token);
+      setAccessToken(body.access_token);
+    }
+    if (body.refresh_token) {
+      localStorage.setItem(REFRESH_STORAGE_KEY, body.refresh_token);
+    }
+    const msg = body.message || 'Changement de mot de passe confirmé et appliqué.';
+    pushToast({ title: msg, tone: 'info' });
+    return msg;
+  }
+
+  async function handleRequestPasswordResetEmail(): Promise<string> {
+    if (!authUser?.email) {
+      throw new Error('Adresse e-mail introuvable sur ce compte.');
+    }
+    const res = await fetch('/api/auth/forgot-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: authUser.email,
+        redirectTo: window.location.origin,
+      }),
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      mode?: 'supabase' | 'local';
+      localResetToken?: string;
+      message?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      throw new Error(body.error || "Impossible d'envoyer le lien de confirmation.");
+    }
+    if (body.mode === 'local' && body.localResetToken) {
+      setRecoveryToken({ localToken: body.localResetToken });
+      clearSession();
+      setActiveView('overview');
+    }
+    const msg =
+      body.message ||
+      'Un e-mail de confirmation pour modifier votre mot de passe a été envoyé.';
+    pushToast({ title: 'Confirmation envoyée', detail: authUser.email, tone: 'info' });
+    return msg;
+  }
+
+  async function handleDeleteAccount(payload: {
+    confirmation: string;
+    current_password: string;
+  }): Promise<void> {
+    const res = await apiFetch('/api/account', {
+      method: 'DELETE',
+      body: JSON.stringify(payload),
+    });
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    if (!res.ok) {
+      throw new Error(body.error || 'Impossible de supprimer le compte.');
+    }
+    clearSession();
+    setActiveView('overview');
+    pushToast({ title: 'Compte supprimé définitivement', tone: 'info' });
+  }
+
   async function handleSaveTransaction(payload: {
     id?: string;
     type: TransactionType;
@@ -347,24 +572,36 @@ export default function App() {
     pushToast({ title: 'Opération supprimée', tone: 'info' });
   }
 
-  async function handleSaveBudget(categoryId: string, limitAmount: number) {
+  async function handleSaveBudgetForMonth(
+    targetMonthKey: string,
+    categoryId: string,
+    limitAmount: number
+  ) {
     const res = await apiFetch('/api/budgets', {
       method: 'PUT',
       body: JSON.stringify({
-        month_key: monthKey,
+        month_key: targetMonthKey,
         category_id: categoryId,
         limit_amount: limitAmount,
       }),
     });
     if (!res.ok) throw new Error('Impossible de mettre à jour le plafond.');
     const result = (await res.json()) as { newlyTriggeredAlerts?: BudgetAlert[] };
-    await fetchBootstrap(monthKey, true);
+    if (targetMonthKey === monthKey) {
+      await fetchBootstrap(monthKey, true);
+    } else {
+      setReportRefreshTrigger((v) => v + 1);
+    }
     handleNewlyTriggeredAlerts(result.newlyTriggeredAlerts);
     pushToast({
       title: 'Enveloppe mensuelle mise à jour',
-      detail: formatEUR(limitAmount),
+      detail: `${formatMonthLabel(targetMonthKey)} · ${formatEUR(limitAmount)}`,
       tone: 'info',
     });
+  }
+
+  async function handleSaveBudget(categoryId: string, limitAmount: number) {
+    await handleSaveBudgetForMonth(monthKey, categoryId, limitAmount);
   }
 
   async function handleCreateCategory(payload: {
@@ -640,13 +877,21 @@ export default function App() {
     { id: 'overview', label: "Vue d'ensemble", icon: LayoutDashboard },
     { id: 'budgets', label: 'Budgets & Seuils', icon: PiggyBank },
     { id: 'transactions', label: 'Transactions', icon: ArrowLeftRight },
+    { id: 'reports', label: 'Rapports', icon: FileSpreadsheet },
     { id: 'recurring', label: 'Récurrences', icon: CalendarClock },
     { id: 'settings', label: 'Paramètres', icon: Settings },
+    { id: 'account', label: 'Compte', icon: User },
   ];
 
-  function selectNav(view: NavView, nextSettingsTab?: SettingsTab) {
+  function selectNav(
+    view: NavView,
+    nextSettingsTab?: SettingsTab,
+    nextReportsTab?: ReportsTab
+  ) {
     if (view === 'transactions') setTxCategoryFilter('all');
     if (nextSettingsTab) setSettingsTab(nextSettingsTab);
+    if (nextReportsTab) setReportsTab(nextReportsTab);
+    if (view === 'reports') setReportsMenuOpen(true);
     setActiveView(view);
     setMobileNavOpen(false);
   }
@@ -663,6 +908,10 @@ export default function App() {
     return (
       <AuthView
         storageStatus={initialStorageStatus}
+        recoveryToken={recoveryToken}
+        recoveryError={recoveryError}
+        onClearRecoveryToken={() => setRecoveryToken(null)}
+        onClearRecoveryError={() => setRecoveryError(null)}
         onAuthenticated={handleAuthenticated}
         onContinueLocalDemo={handleContinueLocalDemo}
       />
@@ -681,13 +930,13 @@ export default function App() {
 
       {/* Sidebar */}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 w-64 bg-white border-r border-slate-200 flex flex-col justify-between transition-transform duration-200 lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-50 w-64 h-dvh lg:h-screen bg-white border-r border-slate-200 flex flex-col justify-between transition-transform duration-200 lg:sticky lg:top-0 lg:shrink-0 lg:translate-x-0 ${
           mobileNavOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        <div>
+        <div className="flex-1 min-h-0 overflow-y-auto">
           {/* Single-element Wordmark */}
-          <div className="h-16 px-6 flex items-center justify-between border-b border-slate-200">
+          <div className="h-16 px-6 flex items-center justify-between border-b border-slate-200 shrink-0">
             <button
               type="button"
               onClick={() => selectNav('overview')}
@@ -719,9 +968,11 @@ export default function App() {
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
-              <span className="text-xs font-semibold text-slate-900 whitespace-nowrap px-2">
-                {formatMonthLabel(monthKey)}
-              </span>
+              <MonthPickerTrigger
+                monthKey={monthKey}
+                onChangeMonth={setMonthKey}
+                variant="sidebar"
+              />
               <button
                 type="button"
                 onClick={() => setMonthKey((m) => shiftMonth(m, 1))}
@@ -738,6 +989,65 @@ export default function App() {
             {navItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeView === item.id;
+              if (item.id === 'reports') {
+                return (
+                  <div key={item.id} className="space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (activeView === 'reports') {
+                          setReportsMenuOpen((open) => !open);
+                        } else {
+                          selectNav('reports');
+                        }
+                      }}
+                      className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                        isActive
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70'
+                      }`}
+                    >
+                      <span className="flex items-center gap-3">
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span>{item.label}</span>
+                      </span>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
+                          reportsMenuOpen ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {reportsMenuOpen && (
+                      <div className="ml-4 pl-3 border-l border-slate-200 space-y-0.5">
+                        {(
+                          [
+                            { id: 'comparative', label: 'Comparatif' },
+                            { id: 'summary', label: 'Synthèse' },
+                            { id: 'journal', label: 'Journal' },
+                          ] as const
+                        ).map((sub) => {
+                          const subActive = activeView === 'reports' && reportsTab === sub.id;
+                          return (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              onClick={() => selectNav('reports', undefined, sub.id)}
+                              className={`w-full text-left px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                                subActive
+                                  ? 'bg-slate-100 text-slate-900 font-semibold'
+                                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                              }`}
+                            >
+                              {sub.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
               return (
                 <button
                   key={item.id}
@@ -758,18 +1068,35 @@ export default function App() {
         </div>
 
         {/* Account & Storage Footer */}
-        <div className="p-4 border-t border-slate-100 space-y-2">
+        <div className="p-4 border-t border-slate-100 space-y-2 shrink-0 bg-white">
           <button
             type="button"
-            onClick={() => selectNav('settings', 'supabase')}
-            className="w-full text-left px-3 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 transition-colors space-y-0.5"
+            onClick={() => selectNav('account')}
+            className={`w-full flex items-center gap-2.5 text-left px-3 py-2 rounded-lg border transition-colors ${
+              activeView === 'account'
+                ? 'border-slate-900 bg-slate-50'
+                : 'border-slate-200 hover:bg-slate-50'
+            }`}
           >
-            <span className="block text-[11px] font-medium text-slate-500">
-              {authUser.mode === 'supabase' ? 'Compte Supabase' : 'Mode local'}
-            </span>
-            <span className="block text-xs font-semibold text-slate-900 truncate">
-              {authUser.full_name || authUser.email}
-            </span>
+            {authUser.avatar_url ? (
+              <img
+                src={authUser.avatar_url}
+                alt={authUser.full_name || authUser.email}
+                className="w-8 h-8 rounded-full object-cover border border-slate-200 shrink-0"
+              />
+            ) : (
+              <span className="w-8 h-8 rounded-full bg-slate-900 text-white text-[11px] font-semibold flex items-center justify-center shrink-0">
+                {getUserInitials(authUser)}
+              </span>
+            )}
+            <div className="min-w-0 flex-1">
+              <span className="block text-[11px] font-medium text-slate-500">
+                {authUser.mode === 'supabase' ? 'Mon compte' : 'Mode local'}
+              </span>
+              <span className="block text-xs font-semibold text-slate-900 truncate">
+                {authUser.full_name || authUser.email}
+              </span>
+            </div>
           </button>
 
           <button
@@ -804,14 +1131,26 @@ export default function App() {
                 /
               </span>
               <h1 className="font-semibold text-slate-900 truncate">
-                {VIEW_LABELS[activeView]}
+                {activeView === 'reports'
+                  ? `Rapports · ${
+                      reportsTab === 'comparative'
+                        ? 'Comparatif'
+                        : reportsTab === 'summary'
+                        ? 'Synthèse'
+                        : 'Journal'
+                    }`
+                  : VIEW_LABELS[activeView]}
               </h1>
               <span className="text-slate-300 hidden md:inline" aria-hidden="true">
                 ·
               </span>
-              <span className="text-xs text-slate-500 hidden md:inline whitespace-nowrap">
-                {formatMonthLabel(monthKey)}
-              </span>
+              <div className="hidden md:flex items-center">
+                <MonthPickerTrigger
+                  monthKey={monthKey}
+                  onChangeMonth={setMonthKey}
+                  variant="header"
+                />
+              </div>
             </div>
           </div>
 
@@ -907,7 +1246,11 @@ export default function App() {
         </header>
 
         {/* Main Viewport */}
-        <main className="flex-1 p-4 sm:p-8 max-w-[1240px] w-full mx-auto space-y-6">
+        <main
+          className={`flex-1 p-4 sm:p-8 ${
+            activeView === 'reports' ? 'max-w-[1520px]' : 'max-w-[1240px]'
+          } w-full mx-auto space-y-6`}
+        >
           {/* Missing Supabase Tables Callout */}
           {data?.storageStatus.tablesMissing && activeView !== 'settings' && (
             <div className="bg-white border border-amber-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -966,7 +1309,15 @@ export default function App() {
               </div>
             )}
 
-          {loadError ? (
+          {activeView === 'account' ? (
+            <AccountView
+              user={authUser}
+              onUpdateProfile={handleUpdateProfile}
+              onChangePassword={handleChangePassword}
+              onRequestPasswordResetEmail={handleRequestPasswordResetEmail}
+              onDeleteAccount={handleDeleteAccount}
+            />
+          ) : loadError ? (
             <div className="bg-white border border-red-200 rounded-xl p-6 text-center space-y-3">
               <p className="text-sm font-semibold text-[#DC2626]">{loadError}</p>
               <button
@@ -1045,6 +1396,35 @@ export default function App() {
                     setTxModalOpen(true);
                   }}
                   onDelete={handleDeleteTransaction}
+                />
+              )}
+
+              {activeView === 'reports' && (
+                <ReportsView
+                  activeTab={reportsTab}
+                  onTabChange={setReportsTab}
+                  currentMonthKey={monthKey}
+                  categories={data.categories}
+                  paymentMethods={data.paymentMethods}
+                  apiFetch={apiFetch}
+                  refreshTrigger={reportRefreshTrigger}
+                  onSaveBudgetForMonth={handleSaveBudgetForMonth}
+                  onEditTransaction={(tx) => {
+                    setEditingTx(tx);
+                    setTxModalOpen(true);
+                  }}
+                  onDeleteTransaction={handleDeleteTransaction}
+                  onNavigateToMonthCategory={(targetMonth, catId) => {
+                    setMonthKey(targetMonth);
+                    setTxCategoryFilter(catId);
+                    setActiveView('transactions');
+                  }}
+                  onNavigateToMonth={(targetMonth) => {
+                    setMonthKey(targetMonth);
+                    setTxCategoryFilter('all');
+                    setActiveView('transactions');
+                  }}
+                  onNavigateToSettingsCategories={() => selectNav('settings', 'categories')}
                 />
               )}
 

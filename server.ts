@@ -4,7 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   type AuthContext,
+  changeUserPassword,
   checkStorageStatus,
+  confirmPasswordReset,
   createCategory,
   createPaymentMethod,
   createRecurringRule,
@@ -13,14 +15,19 @@ import {
   deletePaymentMethod,
   deleteRecurringRule,
   deleteTransaction,
+  deleteUserAccount,
   getBootstrap,
+  getComparativeReport,
   getCurrentMonthKey,
   getEnvDiagnostics,
+  getReportJournal,
   importCategories,
   importPaymentMethods,
   importTransactions,
   markAlertsRead,
+  readLocalAvatarFile,
   refreshSupabaseSession,
+  requestPasswordReset,
   seedDefaultCategoriesInSupabase,
   seedDefaultPaymentMethods,
   signInUser,
@@ -30,6 +37,7 @@ import {
   updatePaymentMethod,
   updateRecurringRule,
   updateTransaction,
+  updateUserProfile,
   upsertMonthlyBudget,
   verifyAuthHeader,
 } from './server/store.ts';
@@ -56,11 +64,41 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
   }
 }
 
+function resolveServerPort(): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '--port' && args[i + 1]) {
+      const p = Number(args[i + 1]);
+      if (Number.isFinite(p) && p > 0) return p;
+    } else if (args[i].startsWith('--port=')) {
+      const p = Number(args[i].slice('--port='.length));
+      if (Number.isFinite(p) && p > 0) return p;
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT);
+  if (
+    process.env.NODE_ENV !== 'production' &&
+    Number.isFinite(envPort) &&
+    Number.isFinite(nginxPort) &&
+    envPort === nginxPort
+  ) {
+    return Number(process.env.DEFAULT_APP_PORT || 3000);
+  }
+  return Number.isFinite(envPort) && envPort > 0 ? envPort : 3000;
+}
+
 async function startServer() {
   const app = express();
-  const PORT = Number(process.env.PORT || 3000);
+  const PORT = resolveServerPort();
 
   app.use(express.json({ limit: '10mb' }));
+  app.use('/api', (req, res, next) => {
+    if (!req.path.startsWith('/account/avatar/')) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    }
+    next();
+  });
 
   app.get('/api/health', async (_req, res) => {
     try {
@@ -122,11 +160,89 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.post('/api/auth/forgot-password', async (req, res) => {
+    try {
+      const result = await requestPasswordReset(req.body || {});
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/auth/confirm-password-reset', async (req, res) => {
+    try {
+      const result = await confirmPasswordReset(req.body || {});
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/account/avatar/:userId', (req, res) => {
+    const file = readLocalAvatarFile(String(req.params.userId || ''));
+    if (!file) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(file.buffer);
+  });
+
+  app.put('/api/account/profile', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const result = await updateUserProfile(req.auth!, req.body || {});
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/account/change-password', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const result = await changeUserPassword(req.auth!, req.body || {});
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/account', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const result = await deleteUserAccount(req.auth!, req.body || {});
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+    }
+  });
+
   // Protected data routes
   app.get('/api/bootstrap', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const month = typeof req.query.month === 'string' ? req.query.month : getCurrentMonthKey();
       const payload = await getBootstrap(req.auth!, month);
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/reports/comparative', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const startMonth = typeof req.query.startMonth === 'string' ? req.query.startMonth : undefined;
+      const endMonth = typeof req.query.endMonth === 'string' ? req.query.endMonth : undefined;
+      const payload = await getComparativeReport(req.auth!, startMonth, endMonth);
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/reports/journal', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const startMonth = typeof req.query.startMonth === 'string' ? req.query.startMonth : undefined;
+      const endMonth = typeof req.query.endMonth === 'string' ? req.query.endMonth : undefined;
+      const payload = await getReportJournal(req.auth!, startMonth, endMonth);
       res.json(payload);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -341,24 +457,38 @@ async function startServer() {
     res.status(e.status || 500).json({ error: e.message || 'Erreur interne du serveur.' });
   });
 
+  let closeVite: (() => Promise<void>) | null = null;
+  let viteInitError: unknown = null;
+
   if (process.env.NODE_ENV !== 'production') {
     let viteMiddleware: express.RequestHandler | null = null;
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const viteReady = import('vite')
       .then(({ createServer: createViteServer }) =>
         createViteServer({
-          server: { middlewareMode: true },
+          server: {
+            middlewareMode: true,
+            hmr: hmrDisabled ? false : undefined,
+            ws: hmrDisabled ? false : undefined,
+          },
           appType: 'spa',
         })
       )
       .then((vite) => {
         viteMiddleware = vite.middlewares;
+        closeVite = () => vite.close();
       })
       .catch((err) => {
+        viteInitError = err;
         console.error('Vite middleware initialization failed:', err);
       });
 
     app.use(async (req, res, next) => {
       await viteReady;
+      if (viteInitError) {
+        res.status(500).send('Vite middleware initialization failed.');
+        return;
+      }
       if (viteMiddleware) {
         viteMiddleware(req, res, next);
         return;
@@ -373,9 +503,36 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Mon portefeuille server running on http://0.0.0.0:${PORT}`);
   });
+
+  server.on('error', (err) => {
+    console.error(`Server failed to listen on port ${PORT}:`, err);
+    process.exit(1);
+  });
+
+  const shutdown = () => {
+    const forceTimer = setTimeout(() => {
+      process.exit(0);
+    }, 500);
+    forceTimer.unref();
+
+    server.close(async () => {
+      if (closeVite) {
+        await closeVite().catch(() => {});
+      }
+      clearTimeout(forceTimer);
+      process.exit(0);
+    });
+    server.closeAllConnections?.();
+  };
+
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

@@ -54,19 +54,23 @@ export function OverviewView({
   const [chartMode, setChartMode] = useState<'distribution' | 'budget_vs_actual'>('distribution');
 
   const totals = useMemo(() => {
-    const income = transactions
+    const incomeCents = transactions
       .filter((t) => t.type === 'income')
-      .reduce((acc, t) => acc + t.amount, 0);
-    const expense = transactions
+      .reduce((acc, t) => acc + Math.round(t.amount * 100), 0);
+    const expenseCents = transactions
       .filter((t) => t.type === 'expense')
-      .reduce((acc, t) => acc + t.amount, 0);
+      .reduce((acc, t) => acc + Math.round(t.amount * 100), 0);
     const expenseCategoryIds = new Set(
       categories.filter((c) => c.type === 'expense').map((c) => c.id)
     );
-    const allocated = budgets
+    const allocatedCents = budgets
       .filter((b) => expenseCategoryIds.has(b.category_id))
-      .reduce((acc, b) => acc + b.limit_amount, 0);
-    const net = income - expense;
+      .reduce((acc, b) => acc + Math.round(b.limit_amount * 100), 0);
+
+    const income = incomeCents / 100;
+    const expense = expenseCents / 100;
+    const allocated = allocatedCents / 100;
+    const net = (incomeCents - expenseCents) / 100;
     const budgetUsagePct = allocated > 0 ? (expense / allocated) * 100 : 0;
     const savingsRate = income > 0 ? ((income - expense) / income) * 100 : 0;
 

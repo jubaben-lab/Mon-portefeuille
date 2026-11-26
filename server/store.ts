@@ -7,10 +7,15 @@ import type {
   BootstrapPayload,
   BudgetAlert,
   Category,
+  ComparativeReportCell,
+  ComparativeReportMonthTotals,
+  ComparativeReportPayload,
+  ComparativeReportRow,
   MonthlyBudget,
   MonthlyHistoryPoint,
   PaymentMethod,
   RecurringRule,
+  ReportJournalPayload,
   StorageStatus,
   Transaction,
   TransactionType,
@@ -30,8 +35,13 @@ interface LocalAuthRecord {
   id: string;
   email: string;
   full_name: string;
+  phone?: string;
+  city?: string;
+  avatar_url?: string;
   password_hash: string;
   token: string;
+  reset_token?: string;
+  reset_expires_at?: number;
 }
 
 export interface AuthContext {
@@ -42,6 +52,7 @@ export interface AuthContext {
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const DATA_FILE = path.join(DATA_DIR, 'budget-store.json');
 const USERS_FILE = path.join(DATA_DIR, 'local-users.json');
+const AVATARS_DIR = path.join(DATA_DIR, 'avatars');
 
 const suppressedRecurringKeys = new Set<string>();
 
@@ -129,6 +140,218 @@ function createSupabaseUserClient(accessToken: string): SupabaseClient | null {
   } catch {
     return null;
   }
+}
+
+function createSupabaseAdminClient(): SupabaseClient | null {
+  const url = cleanEnvValue(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL);
+  const serviceKey = cleanEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY);
+  if (!url || !serviceKey || !/^https?:\/\/.+/.test(url)) return null;
+  try {
+    return createClient(url, serviceKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
+  } catch {
+    return null;
+  }
+}
+
+function mapSupabaseUser(u: {
+  id: string;
+  email?: string | null;
+  user_metadata?: Record<string, unknown>;
+}): AuthUser {
+  const meta = u.user_metadata || {};
+  return {
+    id: u.id,
+    email: u.email || '',
+    full_name:
+      typeof meta.full_name === 'string' && meta.full_name.trim()
+        ? meta.full_name
+        : undefined,
+    phone:
+      typeof meta.phone === 'string' && meta.phone.trim() ? meta.phone : undefined,
+    city: typeof meta.city === 'string' && meta.city.trim() ? meta.city : undefined,
+    avatar_url:
+      typeof meta.avatar_url === 'string' && meta.avatar_url.trim()
+        ? meta.avatar_url
+        : undefined,
+    mode: 'supabase',
+  };
+}
+
+function sanitizeAvatarUserId(userId: string): string {
+  return userId.replace(/[^a-zA-Z0-9_-]/g, '');
+}
+
+function parseImageDataUrl(dataUrl: string): {
+  buffer: Buffer;
+  contentType: string;
+  ext: 'jpg' | 'png' | 'webp';
+} {
+  const match = dataUrl.trim().match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!match) {
+    throw new Error("Format d'image invalide. Utilisez PNG, JPG ou WebP.");
+  }
+  const rawMime = match[1].toLowerCase();
+  const contentType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  const ext: 'jpg' | 'png' | 'webp' =
+    contentType === 'image/png' ? 'png' : contentType === 'image/webp' ? 'webp' : 'jpg';
+  const buffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+  if (buffer.length === 0 || buffer.length > 2 * 1024 * 1024) {
+    throw new Error("L'image est trop volumineuse (2 Mo maximum).");
+  }
+  return { buffer, contentType, ext };
+}
+
+function removeLocalAvatarFiles(userId: string): void {
+  const safeId = sanitizeAvatarUserId(userId);
+  if (!safeId || !fs.existsSync(AVATARS_DIR)) return;
+  for (const ext of ['jpg', 'png', 'webp']) {
+    const filePath = path.join(AVATARS_DIR, `${safeId}.${ext}`);
+    if (fs.existsSync(filePath)) {
+      try {
+        fs.unlinkSync(filePath);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+}
+
+export function readLocalAvatarFile(userId: string): {
+  buffer: Buffer;
+  contentType: string;
+} | null {
+  const safeId = sanitizeAvatarUserId(userId);
+  if (!safeId || !fs.existsSync(AVATARS_DIR)) return null;
+  const candidates: Array<{ ext: string; contentType: string }> = [
+    { ext: 'jpg', contentType: 'image/jpeg' },
+    { ext: 'png', contentType: 'image/png' },
+    { ext: 'webp', contentType: 'image/webp' },
+  ];
+  for (const c of candidates) {
+    const filePath = path.join(AVATARS_DIR, `${safeId}.${c.ext}`);
+    if (fs.existsSync(filePath)) {
+      return {
+        buffer: fs.readFileSync(filePath),
+        contentType: c.contentType,
+      };
+    }
+  }
+  return null;
+}
+
+async function saveAvatarImage(userId: string, dataUrl: string): Promise<string> {
+  const { buffer, contentType, ext } = parseImageDataUrl(dataUrl);
+  const version = Date.now();
+  const adminClient = createSupabaseAdminClient();
+
+  if (adminClient) {
+    try {
+      const { data: bucket } = await adminClient.storage.getBucket('avatars');
+      if (!bucket) {
+        await adminClient.storage.createBucket('avatars', {
+          public: true,
+          fileSizeLimit: 2 * 1024 * 1024,
+        });
+      }
+      const objectPath = `${sanitizeAvatarUserId(userId)}/avatar.${ext}`;
+      const { error: uploadErr } = await adminClient.storage
+        .from('avatars')
+        .upload(objectPath, buffer, {
+          upsert: true,
+          contentType,
+          cacheControl: '3600',
+        });
+      if (!uploadErr) {
+        const { data: pub } = adminClient.storage.from('avatars').getPublicUrl(objectPath);
+        if (pub?.publicUrl) {
+          return `${pub.publicUrl}?v=${version}`;
+        }
+      }
+    } catch {
+      // Fallback to local avatar endpoint if Storage bucket is unavailable
+    }
+  }
+
+  if (!fs.existsSync(AVATARS_DIR)) {
+    fs.mkdirSync(AVATARS_DIR, { recursive: true });
+  }
+  const safeId = sanitizeAvatarUserId(userId);
+  removeLocalAvatarFiles(safeId);
+  fs.writeFileSync(path.join(AVATARS_DIR, `${safeId}.${ext}`), buffer);
+  return `/api/account/avatar/${safeId}?v=${version}`;
+}
+
+async function deleteAvatarImage(userId: string): Promise<void> {
+  removeLocalAvatarFiles(userId);
+  const adminClient = createSupabaseAdminClient();
+  if (adminClient) {
+    try {
+      const safeId = sanitizeAvatarUserId(userId);
+      await adminClient.storage
+        .from('avatars')
+        .remove([`${safeId}/avatar.jpg`, `${safeId}/avatar.png`, `${safeId}/avatar.webp`]);
+    } catch {
+      // Ignore storage deletion errors
+    }
+  }
+}
+
+async function ensureCompactSupabaseAvatar(
+  rawUser: {
+    id: string;
+    email?: string | null;
+    user_metadata?: Record<string, unknown>;
+  },
+  accessToken?: string
+): Promise<{ user: AuthUser; migrated: boolean }> {
+  const meta = { ...(rawUser.user_metadata || {}) };
+  const rawAvatar = typeof meta.avatar_url === 'string' ? meta.avatar_url.trim() : '';
+  if (!rawAvatar || (!rawAvatar.startsWith('data:image/') && rawAvatar.length <= 512)) {
+    return { user: mapSupabaseUser(rawUser), migrated: false };
+  }
+
+  let shortUrl = '';
+  if (rawAvatar.startsWith('data:image/')) {
+    try {
+      shortUrl = await saveAvatarImage(rawUser.id, rawAvatar);
+    } catch {
+      shortUrl = '';
+    }
+  }
+
+  const nextMeta = { ...meta, avatar_url: shortUrl };
+  const adminClient = createSupabaseAdminClient();
+  let updated = false;
+  if (adminClient) {
+    const { error } = await adminClient.auth.admin.updateUserById(rawUser.id, {
+      user_metadata: nextMeta,
+    });
+    updated = !error;
+  } else {
+    const creds = getSupabaseCredentials();
+    if (creds && accessToken) {
+      const resp = await fetch(`${creds.url}/auth/v1/user`, {
+        method: 'PUT',
+        headers: {
+          apikey: creds.key,
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ data: nextMeta }),
+      });
+      updated = resp.ok;
+    }
+  }
+
+  return {
+    user: mapSupabaseUser({
+      ...rawUser,
+      user_metadata: nextMeta,
+    }),
+    migrated: updated,
+  };
 }
 
 export function getCurrentMonthKey(): string {
@@ -662,34 +885,31 @@ export async function verifyAuthHeader(authHeader?: string): Promise<AuthContext
     if (!token) return null;
     const { data, error } = await baseSupabase.auth.getUser(token);
     if (error || !data.user) return null;
+    const { user } = await ensureCompactSupabaseAvatar(data.user, token);
     return {
       accessToken: token,
-      user: {
-        id: data.user.id,
-        email: data.user.email || '',
-        full_name:
-          typeof data.user.user_metadata?.full_name === 'string'
-            ? data.user.user_metadata.full_name
-            : undefined,
-        mode: 'supabase',
-      },
+      user,
     };
   }
 
   // Local fallback auth
   if (!token) return null;
+  const users = readLocalUsers();
   if (token === 'local-demo-token') {
+    const demoProfile = users.find((u) => u.id === 'local-demo');
     return {
       accessToken: token,
       user: {
         id: 'local-demo',
-        email: 'demo@monportefeuille.fr',
-        full_name: 'Compte local',
+        email: demoProfile?.email || 'demo@monportefeuille.fr',
+        full_name: demoProfile?.full_name || 'Compte local',
+        phone: demoProfile?.phone,
+        city: demoProfile?.city,
+        avatar_url: demoProfile?.avatar_url,
         mode: 'local',
       },
     };
   }
-  const users = readLocalUsers();
   const matched = users.find((u) => u.token === token);
   if (!matched) return null;
   return {
@@ -698,6 +918,9 @@ export async function verifyAuthHeader(authHeader?: string): Promise<AuthContext
       id: matched.id,
       email: matched.email,
       full_name: matched.full_name,
+      phone: matched.phone,
+      city: matched.city,
+      avatar_url: matched.avatar_url,
       mode: 'local',
     },
   };
@@ -723,18 +946,23 @@ export async function signInUser(input: {
     if (error || !data.user || !data.session) {
       throw new Error(translateSupabaseAuthError(error?.message || 'Connexion refusée.'));
     }
+    const { user, migrated } = await ensureCompactSupabaseAvatar(
+      data.user,
+      data.session.access_token
+    );
+    let session = data.session;
+    if (migrated && session.refresh_token) {
+      const { data: refreshed } = await supabase.auth.refreshSession({
+        refresh_token: session.refresh_token,
+      });
+      if (refreshed.session) {
+        session = refreshed.session;
+      }
+    }
     return {
-      user: {
-        id: data.user.id,
-        email: data.user.email || email,
-        full_name:
-          typeof data.user.user_metadata?.full_name === 'string'
-            ? data.user.user_metadata.full_name
-            : undefined,
-        mode: 'supabase',
-      },
-      access_token: data.session.access_token,
-      refresh_token: data.session.refresh_token,
+      user,
+      access_token: session.access_token,
+      refresh_token: session.refresh_token,
     };
   }
 
@@ -749,6 +977,9 @@ export async function signInUser(input: {
       id: found.id,
       email: found.email,
       full_name: found.full_name,
+      phone: found.phone,
+      city: found.city,
+      avatar_url: found.avatar_url,
       mode: 'local',
     },
     access_token: found.token,
@@ -787,12 +1018,7 @@ export async function signUpUser(input: {
     }
     if (data.session && data.user) {
       return {
-        user: {
-          id: data.user.id,
-          email: data.user.email || email,
-          full_name: fullName || email.split('@')[0],
-          mode: 'supabase',
-        },
+        user: mapSupabaseUser(data.user),
         access_token: data.session.access_token,
         refresh_token: data.session.refresh_token,
         needsEmailConfirmation: false,
@@ -841,19 +1067,469 @@ export async function refreshSupabaseSession(refreshToken: string): Promise<{
   if (!supabase || !refreshToken) return null;
   const { data, error } = await supabase.auth.refreshSession({ refresh_token: refreshToken });
   if (error || !data.session || !data.user) return null;
+  const { user, migrated } = await ensureCompactSupabaseAvatar(
+    data.user,
+    data.session.access_token
+  );
+  let session = data.session;
+  if (migrated && session.refresh_token) {
+    const { data: reRefreshed } = await supabase.auth.refreshSession({
+      refresh_token: session.refresh_token,
+    });
+    if (reRefreshed.session) {
+      session = reRefreshed.session;
+    }
+  }
+  return {
+    user,
+    access_token: session.access_token,
+    refresh_token: session.refresh_token,
+  };
+}
+
+export async function requestPasswordReset(input: {
+  email: string;
+  redirectTo?: string;
+}): Promise<{
+  ok: true;
+  mode: 'supabase' | 'local';
+  message: string;
+  localResetToken?: string;
+  redirectUrlUsed?: string;
+}> {
+  const email = String(input.email || '').trim().toLowerCase();
+  if (!email || !email.includes('@')) {
+    throw new Error('Veuillez saisir une adresse e-mail valide.');
+  }
+
+  const supabase = createSupabaseBaseClient();
+  if (supabase) {
+    const rawCandidate =
+      input.redirectTo && /^https?:\/\/.+/.test(input.redirectTo)
+        ? input.redirectTo
+        : cleanEnvValue(process.env.APP_URL) || '';
+    let safeRedirect: string | undefined;
+    if (rawCandidate) {
+      try {
+        safeRedirect = new URL(rawCandidate).origin;
+      } catch {
+        safeRedirect = rawCandidate;
+      }
+    }
+    const { error } = await supabase.auth.resetPasswordForEmail(
+      email,
+      safeRedirect ? { redirectTo: safeRedirect } : undefined
+    );
+    if (error) {
+      throw new Error(translateSupabaseAuthError(error.message));
+    }
+    return {
+      ok: true,
+      mode: 'supabase',
+      redirectUrlUsed: safeRedirect,
+      message:
+        'Un e-mail de confirmation pour modifier votre mot de passe a été envoyé à votre adresse. Cliquez sur le lien reçu pour confirmer votre nouveau mot de passe.',
+    };
+  }
+
+  // Local fallback reset token
+  const users = readLocalUsers();
+  const idx = users.findIndex((u) => u.email === email);
+  if (idx === -1) {
+    throw new Error('Aucun compte local trouvé pour cette adresse e-mail.');
+  }
+  const resetToken = crypto.randomBytes(16).toString('hex');
+  users[idx] = {
+    ...users[idx],
+    reset_token: resetToken,
+    reset_expires_at: Date.now() + 15 * 60 * 1000,
+  };
+  writeLocalUsers(users);
+  return {
+    ok: true,
+    mode: 'local',
+    localResetToken: resetToken,
+    message:
+      'Code de confirmation généré en mode local. Saisissez maintenant votre nouveau mot de passe pour le confirmer.',
+  };
+}
+
+export async function confirmPasswordReset(input: {
+  access_token?: string;
+  token_hash?: string;
+  local_token?: string;
+  new_password: string;
+}): Promise<{ ok: true; message: string }> {
+  const newPassword = String(input.new_password || '');
+  if (newPassword.length < 6) {
+    throw new Error('Le nouveau mot de passe doit contenir au moins 6 caractères.');
+  }
+
+  const creds = getSupabaseCredentials();
+  const supabase = createSupabaseBaseClient();
+
+  if (creds && supabase) {
+    let tokenToUse = String(input.access_token || '').trim();
+    if (!tokenToUse && input.token_hash) {
+      const { data, error } = await supabase.auth.verifyOtp({
+        token_hash: String(input.token_hash).trim(),
+        type: 'recovery',
+      });
+      if (error || !data.session?.access_token) {
+        throw new Error(
+          translateSupabaseAuthError(
+            error?.message || 'Lien de confirmation expiré ou invalide.'
+          )
+        );
+      }
+      tokenToUse = data.session.access_token;
+    }
+
+    if (!tokenToUse) {
+      throw new Error('Jeton de confirmation manquant ou expiré.');
+    }
+
+    const resp = await fetch(`${creds.url}/auth/v1/user`, {
+      method: 'PUT',
+      headers: {
+        apikey: creds.key,
+        Authorization: `Bearer ${tokenToUse}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ password: newPassword }),
+    });
+    const body = (await resp.json().catch(() => ({}))) as { msg?: string; message?: string; error_description?: string };
+    if (!resp.ok) {
+      throw new Error(
+        translateSupabaseAuthError(
+          body.msg || body.message || body.error_description || 'Impossible de confirmer le nouveau mot de passe.'
+        )
+      );
+    }
+
+    return {
+      ok: true,
+      message: 'Votre nouveau mot de passe est confirmé. Vous pouvez maintenant vous connecter.',
+    };
+  }
+
+  // Local fallback confirm
+  const localToken = String(input.local_token || '').trim();
+  const users = readLocalUsers();
+  const idx = users.findIndex(
+    (u) =>
+      u.reset_token === localToken &&
+      typeof u.reset_expires_at === 'number' &&
+      u.reset_expires_at > Date.now()
+  );
+  if (idx === -1) {
+    throw new Error('Jeton de confirmation invalide ou expiré.');
+  }
+  users[idx] = {
+    ...users[idx],
+    password_hash: hashPassword(newPassword),
+    reset_token: undefined,
+    reset_expires_at: undefined,
+  };
+  writeLocalUsers(users);
+  return {
+    ok: true,
+    message: 'Votre nouveau mot de passe est confirmé. Vous pouvez maintenant vous connecter.',
+  };
+}
+
+export async function updateUserProfile(
+  auth: AuthContext,
+  input: {
+    full_name?: string;
+    email?: string;
+    phone?: string;
+    city?: string;
+    avatar_url?: string;
+  }
+): Promise<{ user: AuthUser; emailConfirmationRequired?: boolean }> {
+  const fullName = input.full_name !== undefined ? String(input.full_name).trim() : auth.user.full_name || '';
+  const phone = input.phone !== undefined ? String(input.phone).trim() : auth.user.phone || '';
+  const city = input.city !== undefined ? String(input.city).trim() : auth.user.city || '';
+  const nextEmail = input.email !== undefined ? String(input.email).trim().toLowerCase() : auth.user.email;
+
+  if (nextEmail && !nextEmail.includes('@')) {
+    throw new Error('Adresse e-mail invalide.');
+  }
+
+  let avatarUrl = auth.user.avatar_url || '';
+  if (input.avatar_url !== undefined) {
+    const rawAvatar = String(input.avatar_url).trim();
+    if (!rawAvatar) {
+      await deleteAvatarImage(auth.user.id);
+      avatarUrl = '';
+    } else if (rawAvatar.startsWith('data:image/')) {
+      avatarUrl = await saveAvatarImage(auth.user.id, rawAvatar);
+    } else {
+      avatarUrl = rawAvatar;
+    }
+  } else if (avatarUrl.startsWith('data:image/')) {
+    avatarUrl = await saveAvatarImage(auth.user.id, avatarUrl);
+  }
+
+  const creds = getSupabaseCredentials();
+  if (creds && auth.user.mode === 'supabase' && auth.accessToken) {
+    const emailChanged = Boolean(nextEmail && nextEmail !== auth.user.email.toLowerCase());
+    const payload: Record<string, unknown> = {
+      data: {
+        full_name: fullName,
+        phone,
+        city,
+        avatar_url: avatarUrl,
+      },
+    };
+    if (emailChanged) {
+      payload.email = nextEmail;
+    }
+
+    const resp = await fetch(`${creds.url}/auth/v1/user`, {
+      method: 'PUT',
+      headers: {
+        apikey: creds.key,
+        Authorization: `Bearer ${auth.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    const body = (await resp.json().catch(() => ({}))) as {
+      id?: string;
+      email?: string;
+      user_metadata?: Record<string, unknown>;
+      msg?: string;
+      message?: string;
+      error_description?: string;
+    };
+    if (!resp.ok) {
+      throw new Error(
+        translateSupabaseAuthError(
+          body.msg || body.message || body.error_description || 'Impossible de mettre à jour le profil.'
+        )
+      );
+    }
+
+    const updatedUser = mapSupabaseUser({
+      id: body.id || auth.user.id,
+      email: body.email || auth.user.email,
+      user_metadata: body.user_metadata || (payload.data as Record<string, unknown>),
+    });
+
+    return {
+      user: updatedUser,
+      emailConfirmationRequired: emailChanged,
+    };
+  }
+
+  // Local fallback profile update
+  const users = readLocalUsers();
+  const idx = users.findIndex((u) => u.id === auth.user.id);
+  if (idx >= 0) {
+    users[idx] = {
+      ...users[idx],
+      email: nextEmail || users[idx].email,
+      full_name: fullName,
+      phone,
+      city,
+      avatar_url: avatarUrl,
+    };
+  } else if (auth.user.id === 'local-demo') {
+    users.push({
+      id: 'local-demo',
+      email: nextEmail || 'demo@monportefeuille.fr',
+      full_name: fullName || 'Compte local',
+      phone,
+      city,
+      avatar_url: avatarUrl,
+      password_hash: '',
+      token: 'local-demo-token',
+    });
+  }
+  writeLocalUsers(users);
+
   return {
     user: {
-      id: data.user.id,
-      email: data.user.email || '',
-      full_name:
-        typeof data.user.user_metadata?.full_name === 'string'
-          ? data.user.user_metadata.full_name
-          : undefined,
-      mode: 'supabase',
+      id: auth.user.id,
+      email: nextEmail || auth.user.email,
+      full_name: fullName || undefined,
+      phone: phone || undefined,
+      city: city || undefined,
+      avatar_url: avatarUrl || undefined,
+      mode: 'local',
     },
-    access_token: data.session.access_token,
-    refresh_token: data.session.refresh_token,
   };
+}
+
+export async function changeUserPassword(
+  auth: AuthContext,
+  input: {
+    current_password?: string;
+    new_password: string;
+  }
+): Promise<{
+  ok: true;
+  access_token?: string;
+  refresh_token?: string;
+  message: string;
+}> {
+  const currentPassword = String(input.current_password || '');
+  const newPassword = String(input.new_password || '');
+  if (newPassword.length < 6) {
+    throw new Error('Le nouveau mot de passe doit contenir au moins 6 caractères.');
+  }
+
+  const creds = getSupabaseCredentials();
+  const supabase = createSupabaseBaseClient();
+
+  if (creds && supabase && auth.user.mode === 'supabase') {
+    if (!currentPassword) {
+      throw new Error('Veuillez saisir votre mot de passe actuel pour confirmer la modification.');
+    }
+    if (currentPassword === newPassword) {
+      throw new Error('Le nouveau mot de passe doit être différent du mot de passe actuel.');
+    }
+
+    const { data: verifyData, error: verifyErr } = await supabase.auth.signInWithPassword({
+      email: auth.user.email,
+      password: currentPassword,
+    });
+    if (verifyErr || !verifyData.session) {
+      throw new Error('Le mot de passe actuel est incorrect.');
+    }
+
+    const resp = await fetch(`${creds.url}/auth/v1/user`, {
+      method: 'PUT',
+      headers: {
+        apikey: creds.key,
+        Authorization: `Bearer ${verifyData.session.access_token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ password: newPassword }),
+    });
+    const body = (await resp.json().catch(() => ({}))) as {
+      msg?: string;
+      message?: string;
+      error_description?: string;
+    };
+    if (!resp.ok) {
+      throw new Error(
+        translateSupabaseAuthError(
+          body.msg || body.message || body.error_description || 'Impossible de modifier le mot de passe.'
+        )
+      );
+    }
+
+    const { data: refreshedLogin } = await supabase.auth.signInWithPassword({
+      email: auth.user.email,
+      password: newPassword,
+    });
+
+    return {
+      ok: true,
+      access_token: refreshedLogin.session?.access_token || verifyData.session.access_token,
+      refresh_token: refreshedLogin.session?.refresh_token || verifyData.session.refresh_token,
+      message: 'Changement de mot de passe confirmé et appliqué.',
+    };
+  }
+
+  // Local mode
+  const users = readLocalUsers();
+  const idx = users.findIndex((u) => u.id === auth.user.id);
+  if (idx === -1 || auth.user.id === 'local-demo') {
+    throw new Error(
+      'Le compte de démonstration local ne possède pas de mot de passe. Créez un compte dédié pour utiliser cette fonction.'
+    );
+  }
+  if (!currentPassword || users[idx].password_hash !== hashPassword(currentPassword)) {
+    throw new Error('Le mot de passe actuel est incorrect.');
+  }
+  users[idx] = {
+    ...users[idx],
+    password_hash: hashPassword(newPassword),
+  };
+  writeLocalUsers(users);
+  return {
+    ok: true,
+    message: 'Changement de mot de passe confirmé et appliqué.',
+  };
+}
+
+export async function deleteUserAccount(
+  auth: AuthContext,
+  input: {
+    confirmation: string;
+    current_password?: string;
+  }
+): Promise<{ ok: true }> {
+  if (String(input.confirmation || '').trim().toUpperCase() !== 'SUPPRIMER') {
+    throw new Error('Veuillez saisir SUPPRIMER pour confirmer la suppression définitive.');
+  }
+
+  const creds = getSupabaseCredentials();
+  const baseSupabase = createSupabaseBaseClient();
+
+  if (creds && baseSupabase && auth.user.mode === 'supabase') {
+    const currentPassword = String(input.current_password || '');
+    if (!currentPassword) {
+      throw new Error('Veuillez saisir votre mot de passe actuel pour confirmer la suppression.');
+    }
+    const { data: verifyData, error: verifyErr } = await baseSupabase.auth.signInWithPassword({
+      email: auth.user.email,
+      password: currentPassword,
+    });
+    if (verifyErr || !verifyData.session) {
+      throw new Error('Mot de passe actuel incorrect.');
+    }
+
+    const adminClient = createSupabaseAdminClient();
+    const dataClient = adminClient || createSupabaseUserClient(verifyData.session.access_token);
+    if (dataClient) {
+      await Promise.all([
+        dataClient.from('budget_alerts').delete().eq('user_id', auth.user.id),
+        dataClient.from('transactions').delete().eq('user_id', auth.user.id),
+        dataClient.from('recurring_rules').delete().eq('user_id', auth.user.id),
+        dataClient.from('monthly_budgets').delete().eq('user_id', auth.user.id),
+        dataClient.from('categories').delete().eq('user_id', auth.user.id),
+        dataClient.from('payment_methods').delete().eq('user_id', auth.user.id),
+      ]);
+    }
+
+    if (!adminClient) {
+      throw new Error(
+        'La clé SUPABASE_SERVICE_ROLE_KEY est requise côté serveur pour supprimer définitivement un compte Supabase Auth.'
+      );
+    }
+
+    await deleteAvatarImage(auth.user.id);
+    const { error: deleteErr } = await adminClient.auth.admin.deleteUser(auth.user.id);
+    if (deleteErr) {
+      throw new Error(translateSupabaseAuthError(deleteErr.message));
+    }
+    return { ok: true };
+  }
+
+  await deleteAvatarImage(auth.user.id);
+
+  // Local fallback account deletion
+  const users = readLocalUsers();
+  const existing = users.find((u) => u.id === auth.user.id);
+  if (existing && auth.user.id !== 'local-demo') {
+    if (
+      existing.password_hash &&
+      (!input.current_password || existing.password_hash !== hashPassword(input.current_password))
+    ) {
+      throw new Error('Mot de passe actuel incorrect.');
+    }
+  }
+  const filtered = users.filter((u) => u.id !== auth.user.id);
+  writeLocalUsers(filtered);
+  if (auth.user.id === 'local-demo' && fs.existsSync(DATA_FILE)) {
+    fs.unlinkSync(DATA_FILE);
+  }
+  return { ok: true };
 }
 
 function isMissingTableError(error: { code?: string; message?: string } | null | undefined): boolean {
@@ -959,6 +1635,28 @@ function normalizeAlert(row: Record<string, unknown>, categories: Category[]): B
   };
 }
 
+async function fetchAllSupabasePages<T extends Record<string, unknown>>(
+  buildQuery: (from: number, to: number) => PromiseLike<{
+    data: T[] | null;
+    error: { message: string } | null;
+  }>
+): Promise<{ data: T[]; error: { message: string } | null }> {
+  const PAGE_SIZE = 1000;
+  const all: T[] = [];
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await buildQuery(offset, offset + PAGE_SIZE - 1);
+    if (error) return { data: all, error };
+    if (!data || data.length === 0) break;
+    all.push(...data);
+    if (data.length < PAGE_SIZE) break;
+    offset += PAGE_SIZE;
+  }
+
+  return { data: all, error: null };
+}
+
 async function evaluateAlertsForMonth(
   monthKey: string,
   userId: string,
@@ -971,12 +1669,16 @@ async function evaluateAlertsForMonth(
     const [catRes, budRes, txRes, alertRes] = await Promise.all([
       supabase.from('categories').select('*').eq('user_id', userId),
       supabase.from('monthly_budgets').select('*').eq('user_id', userId).eq('month_key', monthKey),
-      supabase
-        .from('transactions')
-        .select('*')
-        .eq('user_id', userId)
-        .eq('month_key', monthKey)
-        .eq('type', 'expense'),
+      fetchAllSupabasePages<Record<string, unknown>>((from, to) =>
+        supabase
+          .from('transactions')
+          .select('*')
+          .eq('user_id', userId)
+          .eq('month_key', monthKey)
+          .eq('type', 'expense')
+          .order('id', { ascending: true })
+          .range(from, to)
+      ),
       supabase.from('budget_alerts').select('*').eq('user_id', userId).eq('month_key', monthKey),
     ]);
 
@@ -992,7 +1694,10 @@ async function evaluateAlertsForMonth(
 
     const spentByCat = new Map<string, number>();
     for (const tx of transactions) {
-      spentByCat.set(tx.category_id, (spentByCat.get(tx.category_id) || 0) + tx.amount);
+      spentByCat.set(
+        tx.category_id,
+        Math.round(((spentByCat.get(tx.category_id) || 0) + tx.amount) * 100) / 100
+      );
     }
 
     for (const budget of budgets) {
@@ -1319,18 +2024,26 @@ export async function getBootstrap(
         .select('*')
         .eq('user_id', auth.user.id)
         .eq('month_key', monthKey),
-      supabase
-        .from('transactions')
-        .select('*')
-        .eq('user_id', auth.user.id)
-        .eq('month_key', monthKey)
-        .order('occurred_on', { ascending: false })
-        .order('created_at', { ascending: false }),
-      supabase
-        .from('transactions')
-        .select('month_key, type, amount')
-        .eq('user_id', auth.user.id)
-        .in('month_key', historyMonths),
+      fetchAllSupabasePages<Record<string, unknown>>((from, to) =>
+        supabase
+          .from('transactions')
+          .select('*')
+          .eq('user_id', auth.user.id)
+          .eq('month_key', monthKey)
+          .order('occurred_on', { ascending: false })
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to)
+      ),
+      fetchAllSupabasePages<Record<string, unknown>>((from, to) =>
+        supabase
+          .from('transactions')
+          .select('month_key, type, amount')
+          .eq('user_id', auth.user.id)
+          .in('month_key', historyMonths)
+          .order('id', { ascending: true })
+          .range(from, to)
+      ),
       supabase
         .from('recurring_rules')
         .select('*')
@@ -1354,25 +2067,28 @@ export async function getBootstrap(
     const recurringRules = (recRes.data || []).map((r) => normalizeRecurring(r));
     const alerts = (alertRes.data || []).map((r) => normalizeAlert(r, categories));
 
-    const historyMap = new Map<string, { income: number; expense: number }>();
-    historyMonths.forEach((mk) => historyMap.set(mk, { income: 0, expense: 0 }));
+    const historyMap = new Map<string, { incomeCents: number; expenseCents: number }>();
+    historyMonths.forEach((mk) => historyMap.set(mk, { incomeCents: 0, expenseCents: 0 }));
 
     for (const row of histTxRes.data || []) {
       const r = row as { month_key: string; type: string; amount: unknown };
       const bucket = historyMap.get(r.month_key);
       if (!bucket) continue;
-      if (r.type === 'income') bucket.income += Number(r.amount || 0);
-      else bucket.expense += Number(r.amount || 0);
+      const cents = Math.round(Number(r.amount || 0) * 100);
+      if (r.type === 'income') bucket.incomeCents += cents;
+      else bucket.expenseCents += cents;
     }
 
     const history: MonthlyHistoryPoint[] = historyMonths.map((mk) => {
       const b = historyMap.get(mk)!;
+      const income = b.incomeCents / 100;
+      const expense = b.expenseCents / 100;
       return {
         month_key: mk,
         label: formatShortFrenchMonth(mk),
-        income: Math.round(b.income * 100) / 100,
-        expense: Math.round(b.expense * 100) / 100,
-        net: Math.round((b.income - b.expense) * 100) / 100,
+        income,
+        expense,
+        net: (b.incomeCents - b.expenseCents) / 100,
       };
     });
 
@@ -2799,4 +3515,280 @@ export async function importPaymentMethods(
   writeLocalStore(data);
   return { createdCount, skippedCount };
 }
+
+function buildMonthRange(startInput?: string, endInput?: string): {
+  startMonth: string;
+  endMonth: string;
+  months: string[];
+} {
+  const defaultEnd = getCurrentMonthKey();
+  const validStart = startInput && /^\d{4}-\d{2}$/.test(startInput) ? startInput : null;
+  const validEnd = endInput && /^\d{4}-\d{2}$/.test(endInput) ? endInput : null;
+
+  let endMonth = validEnd || defaultEnd;
+  let startMonth = validStart || shiftMonthKey(endMonth, -5);
+
+  if (startMonth > endMonth) {
+    const tmp = startMonth;
+    startMonth = endMonth;
+    endMonth = tmp;
+  }
+
+  const months: string[] = [];
+  let cursor = startMonth;
+  while (cursor <= endMonth && months.length < 36) {
+    months.push(cursor);
+    cursor = shiftMonthKey(cursor, 1);
+  }
+
+  // Cap at 24 months keeping the most recent months in the selected range
+  const capped = months.length > 24 ? months.slice(months.length - 24) : months;
+  return {
+    startMonth: capped[0],
+    endMonth: capped[capped.length - 1],
+    months: capped,
+  };
+}
+
+export async function getComparativeReport(
+  auth: AuthContext,
+  startMonthInput?: string,
+  endMonthInput?: string
+): Promise<ComparativeReportPayload> {
+  const { startMonth, endMonth, months } = buildMonthRange(startMonthInput, endMonthInput);
+  const { supabase, status } = await checkStorageStatus(auth.accessToken);
+
+  let categories: Category[] = [];
+  let budgets: MonthlyBudget[] = [];
+  let transactions: Array<{
+    month_key: string;
+    category_id: string;
+    type: TransactionType;
+    amount: number;
+  }> = [];
+
+  let priorBalanceCents = 0;
+
+  if (supabase && !status.tablesMissing) {
+    const [catRes, budRes, txRes, priorTxRes] = await Promise.all([
+      supabase
+        .from('categories')
+        .select('*')
+        .eq('user_id', auth.user.id)
+        .order('created_at', { ascending: true }),
+      fetchAllSupabasePages<Record<string, unknown>>((from, to) =>
+        supabase
+          .from('monthly_budgets')
+          .select('*')
+          .eq('user_id', auth.user.id)
+          .in('month_key', months)
+          .order('id', { ascending: true })
+          .range(from, to)
+      ),
+      fetchAllSupabasePages<Record<string, unknown>>((from, to) =>
+        supabase
+          .from('transactions')
+          .select('id, month_key, category_id, type, amount')
+          .eq('user_id', auth.user.id)
+          .in('month_key', months)
+          .order('id', { ascending: true })
+          .range(from, to)
+      ),
+      fetchAllSupabasePages<Record<string, unknown>>((from, to) =>
+        supabase
+          .from('transactions')
+          .select('id, type, amount')
+          .eq('user_id', auth.user.id)
+          .lt('month_key', startMonth)
+          .order('id', { ascending: true })
+          .range(from, to)
+      ),
+    ]);
+
+    categories = (catRes.data || []).map((r) => normalizeCategory(r));
+    budgets = (budRes.data || []).map((r) => normalizeBudget(r));
+    transactions = (txRes.data || []).map((r) => ({
+      month_key: String(r.month_key),
+      category_id: String(r.category_id),
+      type: r.type === 'income' ? 'income' : 'expense',
+      amount: Number(r.amount || 0),
+    }));
+    for (const r of priorTxRes.data || []) {
+      const cents = Math.round(Number(r.amount || 0) * 100);
+      if (r.type === 'income') priorBalanceCents += cents;
+      else priorBalanceCents -= cents;
+    }
+  } else if (!status.tablesMissing) {
+    const local = readLocalStore();
+    const monthSet = new Set(months);
+    categories = local.categories;
+    budgets = local.budgets.filter((b) => monthSet.has(b.month_key));
+    transactions = local.transactions
+      .filter((t) => monthSet.has(t.month_key))
+      .map((t) => ({
+        month_key: t.month_key,
+        category_id: t.category_id,
+        type: t.type,
+        amount: t.amount,
+      }));
+    for (const t of local.transactions) {
+      if (t.month_key < startMonth) {
+        const cents = Math.round(t.amount * 100);
+        if (t.type === 'income') priorBalanceCents += cents;
+        else priorBalanceCents -= cents;
+      }
+    }
+  }
+
+  const budgetMap = new Map<string, number>();
+  for (const b of budgets) {
+    budgetMap.set(`${b.month_key}:${b.category_id}`, Math.round(b.limit_amount * 100));
+  }
+
+  const actualCatMap = new Map<string, number>();
+  const monthActualTotals = new Map<string, { incomeCents: number; expenseCents: number }>();
+  for (const mk of months) {
+    monthActualTotals.set(mk, { incomeCents: 0, expenseCents: 0 });
+  }
+
+  for (const tx of transactions) {
+    const cents = Math.round(tx.amount * 100);
+    const catKey = `${tx.month_key}:${tx.category_id}:${tx.type}`;
+    actualCatMap.set(catKey, (actualCatMap.get(catKey) || 0) + cents);
+
+    const bucket = monthActualTotals.get(tx.month_key);
+    if (bucket) {
+      if (tx.type === 'income') bucket.incomeCents += cents;
+      else bucket.expenseCents += cents;
+    }
+  }
+
+  const monthPlannedTotals = new Map<string, { incomeCents: number; expenseCents: number }>();
+  for (const mk of months) {
+    monthPlannedTotals.set(mk, { incomeCents: 0, expenseCents: 0 });
+  }
+
+  const rows: ComparativeReportRow[] = categories.map((cat) => {
+    const cells: Record<string, ComparativeReportCell> = {};
+    let rowPlannedCents = 0;
+    let rowActualCents = 0;
+
+    for (const mk of months) {
+      const explicitCents = budgetMap.get(`${mk}:${cat.id}`);
+      const hasExplicitBudget = explicitCents !== undefined;
+      const plannedCents = hasExplicitBudget
+        ? explicitCents
+        : Math.round((cat.default_budget || 0) * 100);
+      const actualCents = actualCatMap.get(`${mk}:${cat.id}:${cat.type}`) || 0;
+
+      cells[mk] = {
+        planned: plannedCents / 100,
+        actual: actualCents / 100,
+        hasExplicitBudget,
+      };
+
+      rowPlannedCents += plannedCents;
+      rowActualCents += actualCents;
+
+      const monthPlannedBucket = monthPlannedTotals.get(mk)!;
+      if (cat.type === 'income') monthPlannedBucket.incomeCents += plannedCents;
+      else monthPlannedBucket.expenseCents += plannedCents;
+    }
+
+    return {
+      category: cat,
+      cells,
+      totalPlanned: rowPlannedCents / 100,
+      totalActual: rowActualCents / 100,
+    };
+  });
+
+  let periodIncomePlannedCents = 0;
+  let periodIncomeActualCents = 0;
+  let periodExpensePlannedCents = 0;
+  let periodExpenseActualCents = 0;
+
+  const monthTotals: ComparativeReportMonthTotals[] = months.map((mk) => {
+    const p = monthPlannedTotals.get(mk)!;
+    const a = monthActualTotals.get(mk)!;
+    periodIncomePlannedCents += p.incomeCents;
+    periodIncomeActualCents += a.incomeCents;
+    periodExpensePlannedCents += p.expenseCents;
+    periodExpenseActualCents += a.expenseCents;
+
+    return {
+      month_key: mk,
+      incomePlanned: p.incomeCents / 100,
+      incomeActual: a.incomeCents / 100,
+      expensePlanned: p.expenseCents / 100,
+      expenseActual: a.expenseCents / 100,
+      netPlanned: (p.incomeCents - p.expenseCents) / 100,
+      netActual: (a.incomeCents - a.expenseCents) / 100,
+    };
+  });
+
+  return {
+    startMonth,
+    endMonth,
+    months,
+    rows,
+    monthTotals,
+    priorRealBalance: priorBalanceCents / 100,
+    periodTotals: {
+      incomePlanned: periodIncomePlannedCents / 100,
+      incomeActual: periodIncomeActualCents / 100,
+      expensePlanned: periodExpensePlannedCents / 100,
+      expenseActual: periodExpenseActualCents / 100,
+      netPlanned: (periodIncomePlannedCents - periodExpensePlannedCents) / 100,
+      netActual: (periodIncomeActualCents - periodExpenseActualCents) / 100,
+    },
+  };
+}
+
+export async function getReportJournal(
+  auth: AuthContext,
+  startMonthInput?: string,
+  endMonthInput?: string
+): Promise<ReportJournalPayload> {
+  const { startMonth, endMonth, months } = buildMonthRange(startMonthInput, endMonthInput);
+  const { supabase, status } = await checkStorageStatus(auth.accessToken);
+
+  let transactions: Transaction[] = [];
+
+  if (supabase && !status.tablesMissing) {
+    const txRes = await fetchAllSupabasePages<Record<string, unknown>>((from, to) =>
+      supabase
+        .from('transactions')
+        .select('*')
+        .eq('user_id', auth.user.id)
+        .in('month_key', months)
+        .order('occurred_on', { ascending: false })
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .range(from, to)
+    );
+    if (txRes.error) {
+      throw new Error(txRes.error.message);
+    }
+    transactions = (txRes.data || []).map((r) => normalizeTransaction(r));
+  } else if (!status.tablesMissing) {
+    const local = readLocalStore();
+    const monthSet = new Set(months);
+    transactions = local.transactions
+      .filter((t) => monthSet.has(t.month_key))
+      .sort((a, b) => {
+        const byDate = b.occurred_on.localeCompare(a.occurred_on);
+        if (byDate !== 0) return byDate;
+        return (b.created_at || '').localeCompare(a.created_at || '');
+      });
+  }
+
+  return {
+    startMonth,
+    endMonth,
+    months,
+    transactions,
+  };
+}
+
 

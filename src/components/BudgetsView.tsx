@@ -28,10 +28,13 @@ export function BudgetsView({
   const [savingId, setSavingId] = useState<string | null>(null);
 
   const rows = useMemo(() => {
-    const actualMap = new Map<string, number>();
+    const actualCentsMap = new Map<string, number>();
     for (const tx of transactions) {
       if (tx.type === activeType) {
-        actualMap.set(tx.category_id, (actualMap.get(tx.category_id) || 0) + tx.amount);
+        actualCentsMap.set(
+          tx.category_id,
+          (actualCentsMap.get(tx.category_id) || 0) + Math.round(tx.amount * 100)
+        );
       }
     }
 
@@ -40,8 +43,11 @@ export function BudgetsView({
       .map((category) => {
         const budget = budgets.find((b) => b.category_id === category.id);
         const limit = budget?.limit_amount ?? category.default_budget ?? 0;
-        const actual = actualMap.get(category.id) || 0;
-        const diff = activeType === 'expense' ? limit - actual : actual - limit;
+        const actual = (actualCentsMap.get(category.id) || 0) / 100;
+        const diff =
+          activeType === 'expense'
+            ? Math.round((limit - actual) * 100) / 100
+            : Math.round((actual - limit) * 100) / 100;
         const ratio = limit > 0 ? (actual / limit) * 100 : 0;
         return { category, limit, actual, diff, ratio };
       })
@@ -49,16 +55,18 @@ export function BudgetsView({
   }, [categories, budgets, transactions, activeType]);
 
   const summary = useMemo(() => {
-    const totalAllocated = rows.reduce((acc, r) => acc + r.limit, 0);
-    const totalActual = rows.reduce((acc, r) => acc + r.actual, 0);
+    const totalAllocatedCents = rows.reduce((acc, r) => acc + Math.round(r.limit * 100), 0);
+    const totalActualCents = rows.reduce((acc, r) => acc + Math.round(r.actual * 100), 0);
+    const totalAllocated = totalAllocatedCents / 100;
+    const totalActual = totalActualCents / 100;
     const warningCount = rows.filter((r) => r.limit > 0 && r.ratio >= 80 && r.ratio < 100).length;
     const overCount = rows.filter((r) => r.limit > 0 && r.ratio >= 100).length;
     const achievementPct = totalAllocated > 0 ? (totalActual / totalAllocated) * 100 : 0;
     return {
       totalAllocated,
       totalActual,
-      totalRemaining: totalAllocated - totalActual,
-      totalIncomeVariance: totalActual - totalAllocated,
+      totalRemaining: (totalAllocatedCents - totalActualCents) / 100,
+      totalIncomeVariance: (totalActualCents - totalAllocatedCents) / 100,
       warningCount,
       overCount,
       achievementPct,

@@ -109,6 +109,7 @@ export function SettingsView({
   );
   const [notifFeedback, setNotifFeedback] = useState('');
   const [copiedSql, setCopiedSql] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState(false);
   const [checkingConn, setCheckingConn] = useState(false);
 
   const filteredCategories = useMemo(() => {
@@ -746,9 +747,53 @@ export function SettingsView({
                     Exécutez le script SQL ci-dessous dans le SQL Editor de votre tableau de bord Supabase pour créer les tables et activer les politiques RLS par <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">user_id</code>.
                   </li>
                   <li>
+                    Dans Supabase (<span className="font-medium text-slate-800">Authentication → URL Configuration</span>), configurez l&apos;URL de l&apos;application ci-dessous comme <span className="font-medium text-slate-800">Site URL</span> et ajoutez-la dans <span className="font-medium text-slate-800">Redirect URLs</span> pour que les e-mails de réinitialisation de mot de passe renvoient ici (et non vers <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">localhost:3000</code>).
+                  </li>
+                  <li>
                     Cliquez sur <strong>Tester la connexion</strong> ci-dessus.
                   </li>
                 </ol>
+              </div>
+
+              <div className="p-4 rounded-lg border border-slate-200 bg-slate-50 space-y-2">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-semibold text-slate-900">
+                      URL de redirection Auth (Site URL &amp; Redirect URLs)
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      À renseigner dans Supabase → Authentication → URL Configuration
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const origin = typeof window !== 'undefined' ? window.location.origin : '';
+                      if (origin && navigator.clipboard) {
+                        navigator.clipboard.writeText(origin).then(() => {
+                          setCopiedUrl(true);
+                          setTimeout(() => setCopiedUrl(false), 2000);
+                        });
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-md transition-colors self-start sm:self-auto"
+                  >
+                    {copiedUrl ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-[#16A34A]" />
+                        Copié
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        Copier l&apos;URL
+                      </>
+                    )}
+                  </button>
+                </div>
+                <p className="font-mono text-xs text-slate-800 bg-white border border-slate-200 rounded px-3 py-2 break-all select-all">
+                  {typeof window !== 'undefined' ? window.location.origin : ''}
+                </p>
               </div>
 
               <div className="space-y-2">
