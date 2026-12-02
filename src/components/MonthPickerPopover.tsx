@@ -5,6 +5,8 @@ import { formatMonthLabel, getCurrentMonthKeyClient } from '../utils/format.ts';
 interface MonthPickerTriggerProps {
   monthKey: string;
   onChangeMonth: (nextMonthKey: string) => void;
+  minMonth?: string;
+  maxMonth?: string;
   variant?: 'sidebar' | 'header' | 'field';
   className?: string;
 }
@@ -27,32 +29,60 @@ const MONTHS_SHORT = [
 export function MonthPickerTrigger({
   monthKey,
   onChangeMonth,
+  minMonth,
+  maxMonth,
   variant = 'sidebar',
   className = '',
 }: MonthPickerTriggerProps) {
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
-  const [browseYear, setBrowseYear] = useState<number>(
-    () => Number(monthKey.slice(0, 4)) || new Date().getFullYear()
+  const currentRealMonth = getCurrentMonthKeyClient();
+
+  const effectiveMinMonth = useMemo(() => {
+    const raw = minMonth && /^\d{4}-\d{2}$/.test(minMonth) ? minMonth : currentRealMonth;
+    return raw;
+  }, [minMonth, currentRealMonth]);
+
+  const effectiveMaxMonth = useMemo(() => {
+    const fallbackMax = `${Number(currentRealMonth.slice(0, 4)) + 1}-12`;
+    const raw = maxMonth && /^\d{4}-\d{2}$/.test(maxMonth) ? maxMonth : fallbackMax;
+    return raw < effectiveMinMonth ? effectiveMinMonth : raw;
+  }, [maxMonth, currentRealMonth, effectiveMinMonth]);
+
+  const minYear = Number(effectiveMinMonth.slice(0, 4));
+  const maxYear = Number(effectiveMaxMonth.slice(0, 4));
+
+  const clampYear = useCallback(
+    (y: number) => Math.max(minYear, Math.min(maxYear, y)),
+    [minYear, maxYear]
+  );
+
+  const clampMonthKey = useCallback(
+    (mk: string) => {
+      if (mk < effectiveMinMonth) return effectiveMinMonth;
+      if (mk > effectiveMaxMonth) return effectiveMaxMonth;
+      return mk;
+    },
+    [effectiveMinMonth, effectiveMaxMonth]
+  );
+
+  const [browseYear, setBrowseYear] = useState<number>(() =>
+    clampYear(Number(monthKey.slice(0, 4)) || new Date().getFullYear())
   );
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  const currentRealMonth = getCurrentMonthKeyClient();
   const activeYear = Number(monthKey.slice(0, 4));
   const activeMonthNum = Number(monthKey.slice(5, 7));
 
   const yearOptions = useMemo(() => {
-    const center = new Date().getFullYear();
-    const minY = Math.min(center - 10, browseYear - 2);
-    const maxY = Math.max(center + 5, browseYear + 2);
     const list: number[] = [];
-    for (let y = minY; y <= maxY; y += 1) {
+    for (let y = minYear; y <= maxYear; y += 1) {
       list.push(y);
     }
     return list;
-  }, [browseYear]);
+  }, [minYear, maxYear]);
 
   const updatePosition = useCallback(() => {
     const el = triggerRef.current;
@@ -74,7 +104,7 @@ export function MonthPickerTrigger({
 
   function handleToggle() {
     if (!open) {
-      setBrowseYear(Number(monthKey.slice(0, 4)) || new Date().getFullYear());
+      setBrowseYear(clampYear(Number(monthKey.slice(0, 4)) || new Date().getFullYear()));
       updatePosition();
       setOpen(true);
     } else {
@@ -122,9 +152,14 @@ export function MonthPickerTrigger({
 
   function handleSelectMonth(monthIndexZeroBased: number) {
     const mm = String(monthIndexZeroBased + 1).padStart(2, '0');
-    onChangeMonth(`${browseYear}-${mm}`);
+    const nextKey = `${browseYear}-${mm}`;
+    if (nextKey < effectiveMinMonth || nextKey > effectiveMaxMonth) return;
+    onChangeMonth(nextKey);
     setOpen(false);
   }
+
+  const canSelectCurrentMonth =
+    currentRealMonth >= effectiveMinMonth && currentRealMonth <= effectiveMaxMonth;
 
   const triggerClass =
     variant === 'sidebar'
@@ -161,16 +196,17 @@ export function MonthPickerTrigger({
           <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
             <button
               type="button"
-              onClick={() => setBrowseYear((y) => y - 1)}
-              className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors"
+              disabled={browseYear <= minYear}
+              onClick={() => setBrowseYear((y) => Math.max(minYear, y - 1))}
+              className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-600"
               aria-label="Année précédente"
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
 
             <select
-              value={browseYear}
-              onChange={(e) => setBrowseYear(Number(e.target.value))}
+              value={clampYear(browseYear)}
+              onChange={(e) => setBrowseYear(clampYear(Number(e.target.value)))}
               aria-label="Choisir l'année"
               className="px-2.5 py-1 text-sm font-semibold font-mono tabular-nums text-slate-900 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:border-slate-900 cursor-pointer"
             >
@@ -183,8 +219,9 @@ export function MonthPickerTrigger({
 
             <button
               type="button"
-              onClick={() => setBrowseYear((y) => y + 1)}
-              className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors"
+              disabled={browseYear >= maxYear}
+              onClick={() => setBrowseYear((y) => Math.min(maxYear, y + 1))}
+              className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-600"
               aria-label="Année suivante"
             >
               <ChevronRight className="w-4 h-4" />
@@ -198,14 +235,19 @@ export function MonthPickerTrigger({
               const candidateKey = `${browseYear}-${String(monthNum).padStart(2, '0')}`;
               const isSelected = browseYear === activeYear && monthNum === activeMonthNum;
               const isCurrentReal = candidateKey === currentRealMonth;
+              const isDisabled =
+                candidateKey < effectiveMinMonth || candidateKey > effectiveMaxMonth;
 
               return (
                 <button
                   key={label}
                   type="button"
+                  disabled={isDisabled}
                   onClick={() => handleSelectMonth(idx)}
                   className={`py-2 px-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
-                    isSelected
+                    isDisabled
+                      ? 'text-slate-300 cursor-not-allowed'
+                      : isSelected
                       ? 'bg-slate-900 text-white font-semibold'
                       : isCurrentReal
                       ? 'border border-slate-300 text-slate-900 hover:bg-slate-100'
@@ -222,11 +264,12 @@ export function MonthPickerTrigger({
           <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
             <button
               type="button"
+              disabled={!canSelectCurrentMonth}
               onClick={() => {
-                onChangeMonth(currentRealMonth);
+                onChangeMonth(clampMonthKey(currentRealMonth));
                 setOpen(false);
               }}
-              className="text-xs font-medium text-slate-700 hover:text-slate-900 hover:underline"
+              className="text-xs font-medium text-slate-700 hover:text-slate-900 hover:underline disabled:text-slate-300 disabled:no-underline disabled:cursor-not-allowed"
             >
               Mois en cours
             </button>

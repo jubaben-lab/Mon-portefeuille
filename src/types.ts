@@ -88,6 +88,13 @@ export interface StorageStatus {
   supabaseMessage: string;
 }
 
+export interface PeriodBounds {
+  minMonth: string;
+  maxMonth: string;
+  earliestTransactionMonth: string | null;
+  latestTransactionMonth: string | null;
+}
+
 export interface BootstrapPayload {
   monthKey: string;
   user: AuthUser;
@@ -101,6 +108,7 @@ export interface BootstrapPayload {
   history: MonthlyHistoryPoint[];
   storageStatus: StorageStatus;
   sqlSchema: string;
+  periodBounds?: PeriodBounds;
 }
 
 export interface ComparativeReportCell {

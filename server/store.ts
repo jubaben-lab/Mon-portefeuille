@@ -2004,58 +2004,86 @@ export async function getBootstrap(
   const { supabase, status } = await checkStorageStatus(auth.accessToken);
   const historyMonths = [-5, -4, -3, -2, -1, 0].map((d) => shiftMonthKey(monthKey, d));
 
+  const currentRealMonth = getCurrentMonthKey();
+  const buildBounds = (earliestTxMonth: string | null, latestTxMonth: string | null) => {
+    const currentYear = Number(currentRealMonth.slice(0, 4));
+    const latestTxYear = latestTxMonth ? Number(latestTxMonth.slice(0, 4)) : currentYear;
+    const maxYear = Math.max(currentYear + 1, latestTxYear + 1);
+    const maxMonth = `${maxYear}-12`;
+    const minMonth = earliestTxMonth && earliestTxMonth <= maxMonth ? earliestTxMonth : currentRealMonth;
+    return {
+      minMonth,
+      maxMonth,
+      earliestTransactionMonth: earliestTxMonth,
+      latestTransactionMonth: latestTxMonth,
+    };
+  };
+
   if (supabase && !status.tablesMissing) {
     await ensureMonthBudgetsAndRecurring(monthKey, auth.user.id, supabase, false);
     const newlyTriggeredAlerts = await evaluateAlertsForMonth(monthKey, auth.user.id, supabase, null);
 
-    const [catRes, pmRes, budRes, txRes, histTxRes, recRes, alertRes] = await Promise.all([
-      supabase
-        .from('categories')
-        .select('*')
-        .eq('user_id', auth.user.id)
-        .order('created_at', { ascending: true }),
-      supabase
-        .from('payment_methods')
-        .select('*')
-        .eq('user_id', auth.user.id)
-        .order('name', { ascending: true }),
-      supabase
-        .from('monthly_budgets')
-        .select('*')
-        .eq('user_id', auth.user.id)
-        .eq('month_key', monthKey),
-      fetchAllSupabasePages<Record<string, unknown>>((from, to) =>
+    const [catRes, pmRes, budRes, txRes, histTxRes, recRes, alertRes, minTxRes, maxTxRes] =
+      await Promise.all([
         supabase
-          .from('transactions')
+          .from('categories')
+          .select('*')
+          .eq('user_id', auth.user.id)
+          .order('created_at', { ascending: true }),
+        supabase
+          .from('payment_methods')
+          .select('*')
+          .eq('user_id', auth.user.id)
+          .order('name', { ascending: true }),
+        supabase
+          .from('monthly_budgets')
+          .select('*')
+          .eq('user_id', auth.user.id)
+          .eq('month_key', monthKey),
+        fetchAllSupabasePages<Record<string, unknown>>((from, to) =>
+          supabase
+            .from('transactions')
+            .select('*')
+            .eq('user_id', auth.user.id)
+            .eq('month_key', monthKey)
+            .order('occurred_on', { ascending: false })
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: false })
+            .range(from, to)
+        ),
+        fetchAllSupabasePages<Record<string, unknown>>((from, to) =>
+          supabase
+            .from('transactions')
+            .select('month_key, type, amount')
+            .eq('user_id', auth.user.id)
+            .in('month_key', historyMonths)
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+        supabase
+          .from('recurring_rules')
+          .select('*')
+          .eq('user_id', auth.user.id)
+          .order('day_of_month', { ascending: true }),
+        supabase
+          .from('budget_alerts')
           .select('*')
           .eq('user_id', auth.user.id)
           .eq('month_key', monthKey)
-          .order('occurred_on', { ascending: false })
-          .order('created_at', { ascending: false })
-          .order('id', { ascending: false })
-          .range(from, to)
-      ),
-      fetchAllSupabasePages<Record<string, unknown>>((from, to) =>
+          .order('created_at', { ascending: false }),
         supabase
           .from('transactions')
-          .select('month_key, type, amount')
+          .select('month_key')
           .eq('user_id', auth.user.id)
-          .in('month_key', historyMonths)
-          .order('id', { ascending: true })
-          .range(from, to)
-      ),
-      supabase
-        .from('recurring_rules')
-        .select('*')
-        .eq('user_id', auth.user.id)
-        .order('day_of_month', { ascending: true }),
-      supabase
-        .from('budget_alerts')
-        .select('*')
-        .eq('user_id', auth.user.id)
-        .eq('month_key', monthKey)
-        .order('created_at', { ascending: false }),
-    ]);
+          .order('month_key', { ascending: true })
+          .limit(1),
+        supabase
+          .from('transactions')
+          .select('month_key')
+          .eq('user_id', auth.user.id)
+          .order('month_key', { ascending: false })
+          .limit(1),
+      ]);
 
     const pmTableMissing = Boolean(pmRes.error && isMissingTableError(pmRes.error));
     const paymentMethods = pmTableMissing
@@ -2066,6 +2094,17 @@ export async function getBootstrap(
     const transactions = (txRes.data || []).map((r) => normalizeTransaction(r));
     const recurringRules = (recRes.data || []).map((r) => normalizeRecurring(r));
     const alerts = (alertRes.data || []).map((r) => normalizeAlert(r, categories));
+
+    const earliestTxRow = (minTxRes.data || [])[0] as { month_key?: unknown } | undefined;
+    const latestTxRow = (maxTxRes.data || [])[0] as { month_key?: unknown } | undefined;
+    const earliestTxMonth =
+      earliestTxRow?.month_key && /^\d{4}-\d{2}$/.test(String(earliestTxRow.month_key))
+        ? String(earliestTxRow.month_key)
+        : null;
+    const latestTxMonth =
+      latestTxRow?.month_key && /^\d{4}-\d{2}$/.test(String(latestTxRow.month_key))
+        ? String(latestTxRow.month_key)
+        : null;
 
     const historyMap = new Map<string, { incomeCents: number; expenseCents: number }>();
     historyMonths.forEach((mk) => historyMap.set(mk, { incomeCents: 0, expenseCents: 0 }));
@@ -2105,6 +2144,7 @@ export async function getBootstrap(
       history,
       storageStatus: { ...status, paymentMethodsTableMissing: pmTableMissing },
       sqlSchema: SUPABASE_SCHEMA_SQL,
+      periodBounds: buildBounds(earliestTxMonth, latestTxMonth),
     };
   }
 
@@ -2130,6 +2170,7 @@ export async function getBootstrap(
       history: emptyHistory,
       storageStatus: status,
       sqlSchema: SUPABASE_SCHEMA_SQL,
+      periodBounds: buildBounds(null, null),
     };
   }
 
@@ -2174,6 +2215,14 @@ export async function getBootstrap(
     };
   });
 
+  let localEarliest: string | null = null;
+  let localLatest: string | null = null;
+  for (const t of refreshed.transactions) {
+    if (!/^\d{4}-\d{2}$/.test(t.month_key)) continue;
+    if (!localEarliest || t.month_key < localEarliest) localEarliest = t.month_key;
+    if (!localLatest || t.month_key > localLatest) localLatest = t.month_key;
+  }
+
   return {
     monthKey,
     user: auth.user,
@@ -2187,6 +2236,7 @@ export async function getBootstrap(
     history,
     storageStatus: status,
     sqlSchema: SUPABASE_SCHEMA_SQL,
+    periodBounds: buildBounds(localEarliest, localLatest),
   };
 }
 
@@ -3536,13 +3586,13 @@ function buildMonthRange(startInput?: string, endInput?: string): {
 
   const months: string[] = [];
   let cursor = startMonth;
-  while (cursor <= endMonth && months.length < 36) {
+  while (cursor <= endMonth && months.length < 72) {
     months.push(cursor);
     cursor = shiftMonthKey(cursor, 1);
   }
 
-  // Cap at 24 months keeping the most recent months in the selected range
-  const capped = months.length > 24 ? months.slice(months.length - 24) : months;
+  // Cap at 72 months keeping the most recent months in the selected range
+  const capped = months.length > 72 ? months.slice(months.length - 72) : months;
   return {
     startMonth: capped[0],
     endMonth: capped[capped.length - 1],

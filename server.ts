@@ -458,12 +458,14 @@ async function startServer() {
   });
 
   let closeVite: (() => Promise<void>) | null = null;
+  let viteMiddleware: express.RequestHandler | null = null;
   let viteInitError: unknown = null;
+  let viteReadyPromise: Promise<void> | null = null;
 
-  if (process.env.NODE_ENV !== 'production') {
-    let viteMiddleware: express.RequestHandler | null = null;
+  const ensureViteReady = (): Promise<void> => {
+    if (viteReadyPromise) return viteReadyPromise;
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
-    const viteReady = import('vite')
+    viteReadyPromise = import('vite')
       .then(({ createServer: createViteServer }) =>
         createViteServer({
           server: {
@@ -482,9 +484,12 @@ async function startServer() {
         viteInitError = err;
         console.error('Vite middleware initialization failed:', err);
       });
+    return viteReadyPromise;
+  };
 
+  if (process.env.NODE_ENV !== 'production') {
     app.use(async (req, res, next) => {
-      await viteReady;
+      await ensureViteReady();
       if (viteInitError) {
         res.status(500).send('Vite middleware initialization failed.');
         return;
@@ -505,6 +510,11 @@ async function startServer() {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Mon portefeuille server running on http://0.0.0.0:${PORT}`);
+    if (process.env.NODE_ENV !== 'production') {
+      setImmediate(() => {
+        void ensureViteReady();
+      });
+    }
   });
 
   server.on('error', (err) => {

@@ -384,6 +384,28 @@ export default function App() {
     return () => document.removeEventListener('mousedown', handleOutsideClick);
   }, [alertsMenuOpen]);
 
+  const { minMonth, maxMonth } = useMemo(() => {
+    const clientRealMonth = getCurrentMonthKeyClient();
+    const clientYear = Number(clientRealMonth.slice(0, 4));
+    const latestTxYear = data?.periodBounds?.latestTransactionMonth
+      ? Number(data.periodBounds.latestTransactionMonth.slice(0, 4))
+      : clientYear;
+    const maxYear = Math.max(clientYear + 1, latestTxYear + 1);
+    const computedMax = `${maxYear}-12`;
+    const earliest = data?.periodBounds?.earliestTransactionMonth;
+    const computedMin = earliest && earliest <= computedMax ? earliest : clientRealMonth;
+    return { minMonth: computedMin, maxMonth: computedMax };
+  }, [data?.periodBounds]);
+
+  useEffect(() => {
+    if (!data || data.monthKey !== monthKey) return;
+    if (monthKey < minMonth) {
+      setMonthKey(minMonth);
+    } else if (monthKey > maxMonth) {
+      setMonthKey(maxMonth);
+    }
+  }, [data, monthKey, minMonth, maxMonth]);
+
   const unreadAlerts = useMemo(
     () => (data?.alerts || []).filter((a) => !a.is_read),
     [data]
@@ -962,21 +984,35 @@ export default function App() {
             <div className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-lg p-1">
               <button
                 type="button"
-                onClick={() => setMonthKey((m) => shiftMonth(m, -1))}
-                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-white rounded-md transition-colors"
+                disabled={monthKey <= minMonth}
+                onClick={() =>
+                  setMonthKey((m) => {
+                    const prev = shiftMonth(m, -1);
+                    return prev < minMonth ? minMonth : prev;
+                  })
+                }
+                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-white rounded-md transition-colors disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-600"
                 aria-label="Mois précédent"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
               <MonthPickerTrigger
                 monthKey={monthKey}
+                minMonth={minMonth}
+                maxMonth={maxMonth}
                 onChangeMonth={setMonthKey}
                 variant="sidebar"
               />
               <button
                 type="button"
-                onClick={() => setMonthKey((m) => shiftMonth(m, 1))}
-                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-white rounded-md transition-colors"
+                disabled={monthKey >= maxMonth}
+                onClick={() =>
+                  setMonthKey((m) => {
+                    const next = shiftMonth(m, 1);
+                    return next > maxMonth ? maxMonth : next;
+                  })
+                }
+                className="p-1.5 text-slate-600 hover:text-slate-900 hover:bg-white rounded-md transition-colors disabled:opacity-35 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-slate-600"
                 aria-label="Mois suivant"
               >
                 <ChevronRight className="w-4 h-4" />
@@ -1147,6 +1183,8 @@ export default function App() {
               <div className="hidden md:flex items-center">
                 <MonthPickerTrigger
                   monthKey={monthKey}
+                  minMonth={minMonth}
+                  maxMonth={maxMonth}
                   onChangeMonth={setMonthKey}
                   variant="header"
                 />
@@ -1404,6 +1442,8 @@ export default function App() {
                   activeTab={reportsTab}
                   onTabChange={setReportsTab}
                   currentMonthKey={monthKey}
+                  minMonth={minMonth}
+                  maxMonth={maxMonth}
                   categories={data.categories}
                   paymentMethods={data.paymentMethods}
                   apiFetch={apiFetch}

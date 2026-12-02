@@ -34,6 +34,8 @@ interface ReportsViewProps {
   activeTab: ReportsTab;
   onTabChange: (tab: ReportsTab) => void;
   currentMonthKey: string;
+  minMonth: string;
+  maxMonth: string;
   categories: Category[];
   paymentMethods: PaymentMethod[];
   apiFetch: (input: string, init?: RequestInit) => Promise<Response>;
@@ -106,10 +108,18 @@ function escapeCsvField(value: string): string {
   return value;
 }
 
+function clampMonthToBounds(mk: string, min: string, max: string): string {
+  if (mk < min) return min;
+  if (mk > max) return max;
+  return mk;
+}
+
 export function ReportsView({
   activeTab,
   onTabChange,
   currentMonthKey,
+  minMonth,
+  maxMonth,
   categories,
   paymentMethods,
   apiFetch,
@@ -121,8 +131,13 @@ export function ReportsView({
   onNavigateToMonth,
   onNavigateToSettingsCategories,
 }: ReportsViewProps) {
-  const [startMonth, setStartMonth] = useState<string>(() => shiftMonth(currentMonthKey, -5));
-  const [endMonth, setEndMonth] = useState<string>(currentMonthKey);
+  const [startMonth, setStartMonth] = useState<string>(() => {
+    const clampedEnd = clampMonthToBounds(currentMonthKey, minMonth, maxMonth);
+    return clampMonthToBounds(shiftMonth(clampedEnd, -5), minMonth, clampedEnd);
+  });
+  const [endMonth, setEndMonth] = useState<string>(() =>
+    clampMonthToBounds(currentMonthKey, minMonth, maxMonth)
+  );
   const [typeFilter, setTypeFilter] = useState<ReportTypeFilter>('all');
   const [search, setSearch] = useState('');
   const [hideZeroRows, setHideZeroRows] = useState(false);
@@ -229,27 +244,53 @@ export function ReportsView({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [confirmingTx, deletingId]);
 
+  useEffect(() => {
+    const nextEnd = clampMonthToBounds(endMonth, minMonth, maxMonth);
+    const nextStart = clampMonthToBounds(startMonth, minMonth, nextEnd);
+    if (nextEnd !== endMonth) setEndMonth(nextEnd);
+    if (nextStart !== startMonth) setStartMonth(nextStart);
+  }, [minMonth, maxMonth, startMonth, endMonth]);
+
   function applyPresetMonths(count: number) {
-    setStartMonth(shiftMonth(currentMonthKey, -(count - 1)));
-    setEndMonth(currentMonthKey);
+    const nextEnd = clampMonthToBounds(currentMonthKey, minMonth, maxMonth);
+    const nextStart = clampMonthToBounds(shiftMonth(nextEnd, -(count - 1)), minMonth, nextEnd);
+    setStartMonth(nextStart);
+    setEndMonth(nextEnd);
   }
 
   function applyCalendarYear() {
-    const year = currentMonthKey.slice(0, 4);
-    setStartMonth(`${year}-01`);
-    setEndMonth(`${year}-12`);
+    const year = clampMonthToBounds(currentMonthKey, minMonth, maxMonth).slice(0, 4);
+    const nextStart = clampMonthToBounds(`${year}-01`, minMonth, maxMonth);
+    const nextEnd = clampMonthToBounds(`${year}-12`, nextStart, maxMonth);
+    setStartMonth(nextStart);
+    setEndMonth(nextEnd);
   }
 
   const activePreset = useMemo(() => {
-    const year = currentMonthKey.slice(0, 4);
-    if (startMonth === `${year}-01` && endMonth === `${year}-12`) return 'year';
-    if (endMonth === currentMonthKey) {
-      if (startMonth === shiftMonth(currentMonthKey, -2)) return '3m';
-      if (startMonth === shiftMonth(currentMonthKey, -5)) return '6m';
-      if (startMonth === shiftMonth(currentMonthKey, -11)) return '12m';
+    const clampedCurrent = clampMonthToBounds(currentMonthKey, minMonth, maxMonth);
+    const year = clampedCurrent.slice(0, 4);
+    const yearStart = clampMonthToBounds(`${year}-01`, minMonth, maxMonth);
+    const yearEnd = clampMonthToBounds(`${year}-12`, yearStart, maxMonth);
+    if (startMonth === yearStart && endMonth === yearEnd) return 'year';
+    if (endMonth === clampedCurrent) {
+      if (
+        startMonth === clampMonthToBounds(shiftMonth(clampedCurrent, -2), minMonth, clampedCurrent)
+      ) {
+        return '3m';
+      }
+      if (
+        startMonth === clampMonthToBounds(shiftMonth(clampedCurrent, -5), minMonth, clampedCurrent)
+      ) {
+        return '6m';
+      }
+      if (
+        startMonth === clampMonthToBounds(shiftMonth(clampedCurrent, -11), minMonth, clampedCurrent)
+      ) {
+        return '12m';
+      }
     }
     return 'custom';
-  }, [startMonth, endMonth, currentMonthKey]);
+  }, [startMonth, endMonth, currentMonthKey, minMonth, maxMonth]);
 
   const yearGroups = useMemo(() => {
     if (!report) return [];
@@ -917,7 +958,15 @@ export function ReportsView({
               <span className="font-medium">Du</span>
               <MonthPickerTrigger
                 monthKey={startMonth}
-                onChangeMonth={setStartMonth}
+                minMonth={minMonth}
+                maxMonth={maxMonth}
+                onChangeMonth={(nextStart) => {
+                  const clampedStart = clampMonthToBounds(nextStart, minMonth, maxMonth);
+                  setStartMonth(clampedStart);
+                  if (clampedStart > endMonth) {
+                    setEndMonth(clampedStart);
+                  }
+                }}
                 variant="field"
               />
             </div>
@@ -925,7 +974,15 @@ export function ReportsView({
               <span className="font-medium">Au</span>
               <MonthPickerTrigger
                 monthKey={endMonth}
-                onChangeMonth={setEndMonth}
+                minMonth={minMonth}
+                maxMonth={maxMonth}
+                onChangeMonth={(nextEnd) => {
+                  const clampedEnd = clampMonthToBounds(nextEnd, minMonth, maxMonth);
+                  setEndMonth(clampedEnd);
+                  if (clampedEnd < startMonth) {
+                    setStartMonth(clampedEnd);
+                  }
+                }}
                 variant="field"
               />
             </div>
